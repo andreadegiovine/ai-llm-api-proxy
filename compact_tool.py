@@ -63,6 +63,23 @@ TOOL_SCHEMA = {
     },
 }
 
+CONTEXT_TOOL_NAME = "context_status"
+CONTEXT_TOOL_TITLE = "Stato del contesto"
+
+CONTEXT_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": CONTEXT_TOOL_NAME,
+        "description": (
+            "Restituisce lo stato attuale del contesto (memoria di lavoro) della conversazione: token usati, "
+            "contesto massimo, spazio libero, soglia della compattazione automatica e se una parte della "
+            "conversazione è già stata riassunta. Usalo quando l'utente chiede quanta memoria o contesto resta, "
+            "oppure prima di operazioni che produrranno risultati molto grandi."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
 SUMMARY_PROMPT = """Sei il modulo di compattazione della memoria di un assistente.
 Ricevi un eventuale riassunto precedente e una porzione di conversazione.
 Produci UN SOLO riassunto aggiornato che sostituirà quei messaggi.
@@ -317,6 +334,23 @@ class Compactor:
         log.info("memoria compattata: %d messaggi riassunti, %d -> %d token (n_ctx %d) in %.1fs",
                  b - k, before, after, n_ctx, time.time() - t0)
         return working, info
+
+    async def context_status(self, messages, tools=None, model=None, summary=None, extra: str = "") -> str:
+        """Testo per il tool context_status: occupazione del contesto per il prossimo giro."""
+        n_ctx = await self.n_ctx(model)
+        used = await self.count_tokens(messages, tools, model)
+        threshold = int(n_ctx * THRESHOLD)
+        lines = [
+            f"Contesto usato: {used} token su {n_ctx} ({used * 100 / n_ctx:.0f}%), liberi {max(n_ctx - used, 0)} token.",
+            f"Compattazione automatica oltre {THRESHOLD * 100:.0f}% ({threshold} token)"
+            + (f": mancano {max(threshold - used, 0)} token." if os.getenv("AUTO_COMPACT", "1") == "1"
+               else ": disattivata."),
+            ("Parte della conversazione è già riassunta (memoria compattata)." if summary
+             else "Nessuna parte della conversazione è stata ancora riassunta."),
+        ]
+        if extra:
+            lines.append(extra)
+        return "\n".join(lines)
 
     @staticmethod
     def describe(info: dict) -> str:

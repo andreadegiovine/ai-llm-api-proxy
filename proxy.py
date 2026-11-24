@@ -65,16 +65,37 @@ MCP_TRANSPORT = os.getenv("MCP_TRANSPORT", "http")               # "http" (strea
 SYSTEM_PROMPT_FILE = os.getenv("SYSTEM_PROMPT_FILE") or str(APP_DIR / "system_prompt.txt")
 MAX_TOOL_ROUNDS = int(os.getenv("MAX_TOOL_ROUNDS", "0"))      # 0 = nessun limite ai giri di tool
 TOOL_REPEAT_LIMIT = int(os.getenv("TOOL_REPEAT_LIMIT", "3"))  # stessa chiamata e stesso risultato N volte = loop
-# true: ragionamenti come <think>...</think> e box <details type="tool_calls"> nel testo (es. Open WebUI)
-# false: solo testo, ragionamenti nel campo standard reasoning_content
-SEND_CHAT_MARKDOWN = os.getenv("SEND_CHAT_MARKDOWN", "false").strip().lower() in ("1", "true", "yes", "on")
-THINK = SEND_CHAT_MARKDOWN
+
+
+def env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name, "").strip().lower()
+    return default if not value else value in ("1", "true", "yes", "on")
+
+
+# Cosa vede il client, attivabile singolarmente (di default solo il ragionamento):
+# ragionamento del modello inviato al client, nel campo standard reasoning_content
+THINKING = env_bool("THINKING", True)
+# con THINKING: ogni ragionamento come blocco <think>...</think> separato, nel punto in cui avviene
+SPLIT_THINKING = env_bool("SPLIT_THINKING", False)
+THINK = THINKING and SPLIT_THINKING
+# markup che sostituisce quello nativo di Open WebUI per i tool: box <details type="tool_calls"> con immagini
+CHAT_MARKDOWN = env_bool("CHAT_MARKDOWN", False)
+# frase di inizio uso di un tool ("Cerco tra i contatti...") e avvisi del proxy (memoria compattata, ultimo giro)
+TOOL_ANNOUNCEMENTS = env_bool("TOOL_ANNOUNCEMENTS", False)
+# frasi di attesa durante ragionamenti e tool lunghi (vedi progress.py)
+PROGRESS_PHRASES = env_bool("PROGRESS_PHRASES", False)
+# Nome del modello presentato ai client (/v1/models, risposte, /props). Vuoto = quello di llama.cpp
+MODEL_NAME = os.getenv("MODEL_NAME", "Alexa").strip()
+# Variabili rinominate: vecchio nome -> nuovo
+RENAMED_VARS = {"SEND_CHAT_MARKDOWN": "CHAT_MARKDOWN e SPLIT_THINKING", "SHOW_THINKING": "THINKING",
+                "SHOW_TOOL_ANNOUNCEMENTS": "TOOL_ANNOUNCEMENTS", "SHOW_PROGRESS_PHRASES": "PROGRESS_PHRASES"}
 # Ragionamento del modello: vuoto = decidono llama.cpp, il template o il client; true/false = forzato
 _thinking = os.getenv("ENABLE_THINKING", "").strip().lower()
 ENABLE_THINKING = (True if _thinking in ("1", "true", "yes", "on")
                    else False if _thinking in ("0", "false", "no", "off") else None)
 AUTO_COMPACT = os.getenv("AUTO_COMPACT", "1") == "1"
 ENABLE_COMPACT_TOOL = os.getenv("ENABLE_COMPACT_TOOL", "1") == "1"
+ENABLE_CONTEXT_TOOL = os.getenv("ENABLE_CONTEXT_TOOL", "1") == "1"  # tool context_status
 PROXY_HOST = os.getenv("PROXY_HOST", "0.0.0.0")
 PROXY_PORT = int(os.getenv("PROXY_PORT", "8081"))
 PROXY_API_KEYS = [k.strip() for k in os.getenv("PROXY_API_KEYS", "").split(",") if k.strip()]
@@ -147,7 +168,8 @@ class McpBridge:
         self.file_args: dict[str, list[str]] = {}  # tool che aprono file -> argomenti con il percorso
         self.titles: dict[str, str] = {}
         # tutti i nomi e i titoli visti: servono a riconoscere le righe "Uso ..." nella cronologia
-        self.labels: set[str] = {compact_tool.TOOL_NAME, compact_tool.TOOL_TITLE}
+        self.labels: set[str] = {compact_tool.TOOL_NAME, compact_tool.TOOL_TITLE,
+                                 compact_tool.CONTEXT_TOOL_NAME, compact_tool.CONTEXT_TOOL_TITLE}
         self._ready = asyncio.Event()
         self._reset = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -190,7 +212,8 @@ class McpBridge:
                     self._reset.clear()
                     self._ready.set()
                     log.info("MCP connesso, tool: %s", sorted(self.names))
-                    if announcer := state.get("announcer"):  # frasi per i tool che non le hanno ancora
+                    announcer = state.get("announcer") if TOOL_ANNOUNCEMENTS else None
+                    if announcer:  # frasi per i tool che non le hanno ancora
                         announcer.schedule(self.url, [{"name": t.name, "title": tool_title(t),
                                                        "description": t.description or ""} for t in tools])
                     await self._reset.wait()
@@ -402,6 +425,11 @@ async def lifespan(app):
         mcp = McpBridge(MCP_URL, MCP_TRANSPORT)
         if ENABLE_PROXY_FEATURES:
             mcp.start()
+        log.info("al client: ragionamento %s, ragionamenti separati <think> %s, markdown dei tool %s, "
+                 "annunci dei tool %s, frasi di attesa %s%s",
+                 *("sì" if x else "no" for x in (THINKING, THINK, CHAT_MARKDOWN, TOOL_ANNOUNCEMENTS,
+                                                  PROGRESS_PHRASES)),
+                 f", modello presentato come '{MODEL_NAME}'" if MODEL_NAME else "")
         log.info("funzioni del proxy %s; log degli scambi %s", "attive" if ENABLE_PROXY_FEATURES
                  else "disattivate (inoltro puro a llama.cpp)", EXCHANGE_LOG if LOG_EXCHANGES else "disattivato")
         history = None
@@ -419,10 +447,20 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
+STATIC_UI_RE = re.compile(r"^/(index\.html)?$|\.(html|js|mjs|css|svg|png|jpe?g|ico|webp|gif|woff2?|ttf|map|"
+                          r"webmanifest)$", re.I)
+
+
+def is_static_ui(request: Request) -> bool:
+    """Pagine e file statici dell'interfaccia web di llama.cpp: si caricano senza API key (come fa
+    llama.cpp); la chiave si inserisce poi nelle impostazioni dell'interfaccia e vale per le API."""
+    return request.method in ("GET", "HEAD") and bool(STATIC_UI_RE.search(request.url.path))
+
+
 @app.middleware("http")
 async def check_api_key(request: Request, call_next):
     """Con PROXY_API_KEYS impostata, accetta solo `Authorization: Bearer <key>` (o `x-api-key`)."""
-    if PROXY_API_KEYS and request.url.path != "/health":
+    if PROXY_API_KEYS and request.url.path != "/health" and not is_static_ui(request):
         auth = request.headers.get("authorization", "")
         key = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
         if not any(hmac.compare_digest(key.encode(), k.encode()) for k in PROXY_API_KEYS):
@@ -504,6 +542,8 @@ def prepare_body(raw: dict):
     server_tools = list(state["mcp"].tools)
     if ENABLE_COMPACT_TOOL:
         server_tools.append(compact_tool.TOOL_SCHEMA)
+    if ENABLE_CONTEXT_TOOL:
+        server_tools.append(compact_tool.CONTEXT_TOOL_SCHEMA)
     if server_tools:
         body["tools"] = server_tools
     return body, stream, include_usage, set()
@@ -651,6 +691,16 @@ async def execute_server_tools(body: dict, session: Session, assistant_msg: dict
                 shrink=lambda: detach_files(session, everything=True))
             session.apply_compaction(info, working)
             results.append(compactor.describe(info))
+        elif name == compact_tool.CONTEXT_TOOL_NAME:
+            log.info("tool %s", name)
+            openings, _ = file_refs.find_openings(session.conv, state["mcp"].file_args)
+            intact = sum(1 for o in openings if id(o.msg) not in session.originals)
+            extra = (f"Messaggi nel contesto: {len(session.conv)}. File aperti dai tool ancora interi: {intact} "
+                     f"(restano interi gli ultimi {file_refs.KEEP_LAST}, i precedenti diventano il loro percorso)."
+                     if file_refs.KEEP_LAST >= 0 else f"Messaggi nel contesto: {len(session.conv)}.")
+            results.append(await compactor.context_status(
+                compactor.build(system_messages(session), session.summary, session.conv + [assistant_msg]),
+                body.get("tools"), model, session.summary, extra))
         else:
             log.info("tool %s %s", name, raw_args)
             shown = len(media.shown)
@@ -837,6 +887,8 @@ def log_response_end(rounds: int, tools_done: int, finish: str | None, content: 
 def tool_display_name(name: str) -> str:
     if name == compact_tool.TOOL_NAME:
         return compact_tool.TOOL_TITLE
+    if name == compact_tool.CONTEXT_TOOL_NAME:
+        return compact_tool.CONTEXT_TOOL_TITLE
     return state["mcp"].titles.get(name) or name
 
 
@@ -1019,6 +1071,11 @@ async def chat(req: Request):
     log_exchange("client_request", request_id, raw)
     if not ENABLE_PROXY_FEATURES:
         return await forward_chat(raw, request_id)
+    if MODEL_NAME and raw.get("model") == MODEL_NAME:  # nome presentato ai client -> modello di llama.cpp
+        if real := await llama_model_id():
+            raw["model"] = real
+        else:
+            raw.pop("model")
     body, stream, include_usage, client_names = prepare_body(raw)
     session = open_session(raw.get("messages") or [], req.headers.get(HISTORY_CHAT_ID_HEADER))
     if stream:
@@ -1037,17 +1094,18 @@ async def chat_once(body, session: Session, client_names, request_id: str = ""):
     repeats, repeated = RepeatDetector(), None
     announce = announce_tracker()
     segments: list[str] = []    # testo visibile, nell'ordine in cui è avvenuto
-    reasonings: list[str] = []  # ragionamenti, se SEND_CHAT_MARKDOWN=false
+    reasonings: list[str] = []  # ragionamenti per reasoning_content (THINKING senza SPLIT_THINKING)
 
     def add_reasoning(text):
-        if text:
+        if text and THINKING:
             if THINK:
                 segments.append(f"<think>\n{text}\n</think>")
             else:
                 reasonings.append(text)
 
     def add_status(text):
-        segments.append(text)
+        if TOOL_ANNOUNCEMENTS:
+            segments.append(text)
 
     for rnd in tool_rounds():
         if (repeated or MAX_TOOL_ROUNDS > 0 and rnd == MAX_TOOL_ROUNDS - 1) and body.get("tools") and not limit_hit:
@@ -1092,7 +1150,7 @@ async def chat_once(body, session: Session, client_names, request_id: str = ""):
             body, session, assistant_tool_message(msg.get("content") or "", server, thought), server)
         tools_done += len(server)
         repeated = repeats.add(server, results)
-        if SEND_CHAT_MARKDOWN:
+        if CHAT_MARKDOWN:
             segments.append("\n".join(tool_box(c, r, i) for c, r, i in zip(server, results, results.images)))
 
     msg = data["choices"][0]["message"]
@@ -1103,6 +1161,8 @@ async def chat_once(body, session: Session, client_names, request_id: str = ""):
         msg["content"] = "\n\n".join(segments)
     if reasonings:
         msg["reasoning_content"] = "\n\n".join(reasonings)
+    if MODEL_NAME:
+        data["model"] = MODEL_NAME
     data.update(stats.fields())
     save_session(session)
     log_exchange("client_response", request_id, data)
@@ -1156,8 +1216,8 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
     role_sent = False
     stats = RunStats()
     need_sep = False  # separa con una riga vuota il testo di giri diversi
-    in_think = False  # SEND_CHAT_MARKDOWN=true: blocco <think> aperto
-    reasoning_sent = False  # SEND_CHAT_MARKDOWN=false: separa i ragionamenti di giri diversi
+    in_think = False  # SPLIT_THINKING=true: blocco <think> aperto
+    reasoning_sent = False  # reasoning_content: separa i ragionamenti di giri diversi
 
     def open_think() -> str:
         nonlocal in_think, need_sep
@@ -1181,11 +1241,14 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
         if not role_sent:
             delta = {"role": "assistant", **delta}
             role_sent = True
-        return sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+        return sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME or model,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **(extra or {})})
 
     def status_chunk(text):
+        """Annunci dei tool e avvisi del proxy (TOOL_ANNOUNCEMENTS); "" se disattivati."""
         nonlocal need_sep
+        if not TOOL_ANNOUNCEMENTS:
+            return ""
         prefix = "\n\n" if need_sep else ""
         need_sep = False
         progress_timer.visible()
@@ -1218,11 +1281,12 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
     tools_done, limit_hit = 0, False
     repeats, repeated = RepeatDetector(), None
     announce = announce_tracker()
-    progress_timer = progress.Progress(state.get("progress_phrases") or {})
+    progress_timer = progress.Progress(state.get("progress_phrases") or {} if PROGRESS_PHRASES else {})
 
     for rnd in tool_rounds():
         if (repeated or MAX_TOOL_ROUNDS > 0 and rnd == MAX_TOOL_ROUNDS - 1) and body.get("tools") and not limit_hit:
-            yield status_chunk(force_final_round(body, session, repeated))  # ultimo giro: obbliga una risposta testuale
+            if note := status_chunk(force_final_round(body, session, repeated)):  # ultimo giro: risposta testuale
+                yield note
             limit_hit = True
 
         phase = "risultati" if rnd else "attesa"  # fase per le frasi di attesa
@@ -1230,7 +1294,8 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
         async for out in waiting(prep, phase):
             yield out
         if notice := compact_notice(prep.result()):
-            yield status_chunk(notice)
+            if note := status_chunk(notice):
+                yield note
 
         text_parts: list[str] = []
         thought_parts: list[str] = []
@@ -1293,6 +1358,9 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
                         out = ""
                         if THINK and (thought := fwd.pop("reasoning_content", None) or fwd.pop("reasoning", None)):
                             out += open_think() + thought  # ragionamento come <think> nel punto in cui avviene
+                        elif not THINKING:  # ragionamento non inviato al client
+                            fwd.pop("reasoning_content", None)
+                            fwd.pop("reasoning", None)
                         elif fwd.get("reasoning_content"):
                             if first_thought and reasoning_sent:
                                 fwd["reasoning_content"] = "\n\n" + fwd["reasoning_content"]
@@ -1347,8 +1415,8 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
             save_session(session)  # prima della fine dello stream: il client può subito riprendere
             yield chunk({}, finish or "stop", extra=stats.fields())
             if include_usage and stats.usage():
-                yield sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                           "choices": [], **stats.fields()})
+                yield sse({"id": cid, "object": "chat.completion.chunk", "created": created,
+                           "model": MODEL_NAME or model, "choices": [], **stats.fields()})
             yield DONE
             return
 
@@ -1356,7 +1424,8 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
 
         # tool lato proxy: avvisa in chat, esegui, poi nuovo giro nello stesso stream
         if phrase := announce.text(server):
-            yield status_chunk(phrase)
+            if note := status_chunk(phrase):
+                yield note
         tools_done += len(server)
         task = asyncio.create_task(execute_server_tools(
             body, session, assistant_tool_message("".join(text_parts), server, "".join(thought_parts)), server))
@@ -1367,7 +1436,7 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
             yield error(f"errore nell'esecuzione dei tool: {task.exception()}")
             return
         repeated = repeats.add(server, task.result())
-        if SEND_CHAT_MARKDOWN:
+        if CHAT_MARKDOWN:
             res = task.result()
             boxes = "\n".join(tool_box(c, r, i) for c, r, i in zip(server, res, res.images))
             yield chunk({"content": ("\n\n" if need_sep else "") + boxes + "\n\n"})
@@ -1375,14 +1444,66 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
             progress_timer.visible()
 
 
-# ====================================================================== tutto il resto
-@app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+# ====================================================================== nome del modello
+async def llama_model_id() -> str | None:
+    """Id del modello di llama.cpp (il primo di /v1/models), letto una volta."""
+    if not state.get("llama_model"):
+        try:
+            r = await state["http"].get("/v1/models")
+            state["llama_model"] = r.json()["data"][0]["id"]
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
+            log.warning("modello di llama.cpp non leggibile da /v1/models: %s", e)
+            return None
+    return state["llama_model"]
+
+
+@app.get("/v1/models")
+@app.get("/models")
+async def models(req: Request):
+    """Elenco dei modelli di llama.cpp; con MODEL_NAME il modello compare con quel nome."""
+    r = await state["http"].get(req.url.path, params=req.query_params)
+    if not (MODEL_NAME and ENABLE_PROXY_FEATURES) or r.status_code != 200:
+        return Response(r.content, r.status_code, media_type=r.headers.get("content-type"))
+    data = r.json()
+    real = (data.get("data") or [{}])[0].get("id")
+    state["llama_model"] = state.get("llama_model") or real
+    if data.get("data"):
+        data["data"] = [{**data["data"][0], "id": MODEL_NAME}]
+    if data.get("models"):  # formato stile Ollama di llama.cpp
+        data["models"] = [{**data["models"][0], "name": MODEL_NAME, "model": MODEL_NAME}]
+    return JSONResponse(data)
+
+
+@app.get("/props")
+async def props(req: Request):
+    """Proprietà di llama.cpp (usate dalla sua interfaccia web); con MODEL_NAME anche qui il nome scelto."""
+    r = await state["http"].get("/props", params=req.query_params)
+    if not (MODEL_NAME and ENABLE_PROXY_FEATURES) or r.status_code != 200:
+        return Response(r.content, r.status_code, media_type=r.headers.get("content-type"))
+    data = r.json()
+    if "model_alias" in data:
+        data["model_alias"] = MODEL_NAME
+    return JSONResponse(data)
+
+
+# ====================================================================== tutto il resto (es. interfaccia web di llama.cpp)
+# Intestazioni passate tra client e llama.cpp: servono alle pagine dell'interfaccia web (compressione, cache)
+FORWARD_REQUEST_HEADERS = ("content-type", "accept", "accept-encoding", "accept-language", "if-none-match",
+                           "if-modified-since", "range", "cache-control")
+FORWARD_RESPONSE_HEADERS = ("content-encoding", "cache-control", "etag", "last-modified", "content-disposition",
+                            "accept-ranges", "content-range", "vary", "location")
+
+
+@app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
 async def passthrough(path: str, req: Request):
     http: httpx.AsyncClient = state["http"]
+    headers = {k: v for k in FORWARD_REQUEST_HEADERS if (v := req.headers.get(k))}
+    headers.setdefault("accept-encoding", "identity")
     upstream = http.build_request(req.method, "/" + path, params=req.query_params, content=await req.body(),
-                                  headers={"content-type": req.headers.get("content-type", "application/json")})
+                                  headers=headers)
     r = await http.send(upstream, stream=True)
     return StreamingResponse(r.aiter_raw(), status_code=r.status_code, media_type=r.headers.get("content-type"),
+                             headers={k: v for k in FORWARD_RESPONSE_HEADERS if (v := r.headers.get(k))},
                              background=BackgroundTask(r.aclose))
 
 
@@ -1391,8 +1512,10 @@ if __name__ == "__main__":
 
     for old in ("TOOL_STATUS", "REASONING_FORMAT"):
         if os.getenv(old):
-            log.warning("%s non è più usata: ora l'avviso 'Uso \"...\"' è sempre attivo e "
-                        "<think>/box dei tool si attivano con SEND_CHAT_MARKDOWN=true", old)
+            log.warning("%s non è più usata: vedi TOOL_ANNOUNCEMENTS, THINKING, SPLIT_THINKING e CHAT_MARKDOWN", old)
+    for old, new in RENAMED_VARS.items():
+        if os.getenv(old):
+            log.warning("%s non è più usata, viene ignorata: ora si chiama %s (vedi README)", old, new)
     if not PROXY_API_KEYS:
         log.warning("PROXY_API_KEYS non impostata: il proxy accetta richieste da chiunque lo raggiunga")
     uvicorn.run(app, host=PROXY_HOST, port=PROXY_PORT, proxy_headers=True, forwarded_allow_ips=FORWARDED_ALLOW_IPS)

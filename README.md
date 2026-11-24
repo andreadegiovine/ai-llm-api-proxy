@@ -9,13 +9,17 @@ lo chiami (Open WebUI, app, script), il proxy:
 - fa **streaming reale** token per token, anche tra un giro di tool e l'altro;
 - inoltra le **statistiche di llama.cpp** (`usage`, `timings`: token, tempi, velocità,
   `prompt_progress`), sommate su tutti i giri di tool della risposta;
-- annuncia in chat l'uso dei tool con **frasi naturali** («Cerco tra i contatti...»), generate dal
-  modello una volta per tool e pensate per le conversazioni vocali;
-  con `SEND_CHAT_MARKDOWN=true` aggiunge il **box nativo dei tool** di Open WebUI (argomenti e
-  risultato) e mostra ogni ragionamento nel punto in cui avviene;
+- di default risponde come llama.cpp: testo nel campo `content` e ragionamento nel campo standard
+  `reasoning_content`. Si possono attivare **singolarmente** i ragionamenti separati come `<think>`
+  (`SPLIT_THINKING`), il box nativo dei tool di Open WebUI (`CHAT_MARKDOWN`), gli annunci dei tool con
+  **frasi naturali** pensate per le conversazioni vocali (`TOOL_ANNOUNCEMENTS`) e le **frasi di
+  attesa** (`PROGRESS_PHRASES`);
+- presenta il modello ai client con il nome scelto (`MODEL_NAME`) ed eroga anche
+  l'**interfaccia web di llama.cpp**, che così usa tutte le funzioni del proxy;
 - **compatta la memoria** quando il prompt si avvicina al contesto massimo, facendo riassumere
   i messaggi più vecchi allo stesso modello (`compact_tool.py`). Espone anche il tool
-  `compact_memory`, che il modello può chiamare di sua iniziativa;
+  `compact_memory`, che il modello può chiamare di sua iniziativa, e `context_status`, che restituisce
+  lo stato attuale del contesto;
 - salva ogni conversazione nel **database history** (messaggi, ragionamenti, tool call e risultati):
   quando il client la riprende, il modello ritrova l'intero scambio, come senza proxy;
 - con `PROXY_API_KEYS` accetta solo client con una **API key** valida.
@@ -140,7 +144,7 @@ reinserire dopo ogni aggiornamento, conviene metterle nel servizio (vedi sotto).
 ### Variabili fisse nel servizio systemd
 
 Le variabili che hai personalizzato (indirizzi di llama.cpp e MCP, API key, opzioni come
-`SEND_CHAT_MARKDOWN`) conviene metterle in `/etc/llm-proxy/llm-proxy.env`, fuori dalla repo. Il servizio
+`CHAT_MARKDOWN`) conviene metterle in `/etc/llm-proxy/llm-proxy.env`, fuori dalla repo. Il servizio
 della repo lo carica (`EnvironmentFile=-/etc/llm-proxy/llm-proxy.env`; il `-` lo rende facoltativo) e le
 sue variabili hanno la precedenza su `.env`. Così `.env` può essere sostituito a ogni aggiornamento con
 `.env.example` senza perdere la configurazione.
@@ -159,7 +163,7 @@ sue variabili hanno la precedenza su `.env`. Così `.env` può essere sostituito
    MCP_URL=http://192.168.1.11:8000/mcp
    MCP_TRANSPORT=http
    PROXY_API_KEYS=chiave-openwebui,chiave-telefono
-   SEND_CHAT_MARKDOWN=true
+   CHAT_MARKDOWN=true
    ```
 
 2. Rendilo leggibile solo da root (systemd lo legge prima di avviare il servizio con l'utente
@@ -317,47 +321,48 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
   senza history i riassunti sono tenuti in cache (in memoria) per prefisso di conversazione: il client
   rimanda tutta la cronologia a ogni turno, ma il riassunto viene calcolato una volta sola.
 
-## Uso dei tool e ragionamenti in chat
+## Cosa vede il client
 
-Prima di usare un tool il proxy lo annuncia in chat con una frase naturale (vedi
-[Annunci dei tool](#annunci-dei-tool)), per esempio:
+Di default il proxy risponde come llama.cpp: il testo del modello nel campo `content` e il
+ragionamento nel campo standard `reasoning_content`, che ogni client mostra a modo suo. Il resto si
+attiva **singolarmente**, con variabili indipendenti:
 
-```
-Cerco tra i contatti...
-```
-
-`SEND_CHAT_MARKDOWN` decide se aggiungere markup che solo alcuni client sanno interpretare:
-
-| | `false` (default) | `true` |
+| Variabile | Default | Con `true` |
 |---|---|---|
-| Ragionamenti | campo standard `reasoning_content` | blocchi `<think>...</think>` nel testo, nel punto in cui avvengono |
-| Dopo ogni tool | nulla | box `<details type="tool_calls">` con argomenti, risultato e immagini restituite |
-| Adatto a | qualunque client OpenAI-compatibile | **Open WebUI** |
+| `THINKING` | `true` | il ragionamento del modello arriva al client nel campo standard `reasoning_content`. Con `false` il client non lo riceve, ma il modello ragiona comunque: per disattivare il ragionamento del modello c'è `ENABLE_THINKING` |
+| `SPLIT_THINKING` | `false` | con `THINKING=true`, ogni ragionamento arriva come blocco `<think>...</think>` separato nel testo, nel punto in cui avviene (prima e dopo ogni tool), invece che in `reasoning_content` |
+| `CHAT_MARKDOWN` | `false` | dopo ogni tool il box `<details type="tool_calls">` con argomenti, risultato e immagini restituite: il markdown che sostituisce quello nativo di Open WebUI per le risposte dei tool |
+| `TOOL_ANNOUNCEMENTS` | `false` | prima di usare un tool una frase di inizio uso («Cerco tra i contatti...», vedi [Annunci dei tool](#annunci-dei-tool)), più gli avvisi del proxy («Memoria compattata...», ultimo giro senza tool) |
+| `PROGRESS_PHRASES` | `false` | le [frasi di attesa](#frasi-di-attesa) durante ragionamenti e tool lunghi |
 
-Con `true`, in Open WebUI una risposta con un tool appare come: ragionamento → annuncio →
-box nativo del tool (argomenti in ingresso, risultato in uscita; i tool falliti sono segnati come
-errore) → ragionamento → risposta. Il box compare quando il tool ha finito; mentre lavora resta
-visibile l'annuncio.
+`<think>` e `<details …>` sono convenzioni di Open WebUI: gli altri client li mostrerebbero grezzi.
+Lo standard OpenAI che segue llama.cpp non ha un campo per i risultati di tool eseguiti dal server:
+senza `CHAT_MARKDOWN` i client mostrano solo testo e ragionamento.
+
+Con `SPLIT_THINKING=true` e `CHAT_MARKDOWN=true`, in Open WebUI una risposta con un tool appare come:
+ragionamento → annuncio (se attivo) → box nativo del tool (argomenti in ingresso, risultato in uscita;
+i tool falliti sono segnati come errore) → ragionamento → risposta. Il box compare quando il tool ha
+finito.
 
 Le immagini restituite da un tool (es. le anteprime di `cerca_immagini`, uno screenshot) compaiono
 sotto il box, anche quando è chiuso, come quando Open WebUI esegue i tool da solo: il proxy le mette
 nell'attributo `files` del box. Vengono mostrate all'utente anche con `TOOL_IMAGES=false`. Restano
 salvate in base64 nella chat di Open WebUI, che quindi occupa più spazio; il proxy toglie i box dalla
-cronologia rimandata dal client, quindi non pesano sul modello. Con `false` le immagini dei tool
-arrivano solo al modello: per mostrarle all'utente il modello deve scrivere il loro markdown nella
+cronologia rimandata dal client, quindi non pesano sul modello. Con `CHAT_MARKDOWN=false` le immagini
+dei tool arrivano solo al modello: per mostrarle all'utente il modello deve scrivere il loro markdown nella
 risposta (`![descrizione](URL)`).
 
-Con `false` non c'è markup: i client che non interpretano questi tag non vedono `<think>` o
-`<details …>` grezzi in chat. Open WebUI in questo caso unisce tutti i ragionamenti in un solo
-blocco in cima alla risposta, perché tratta così `reasoning_content` quando c'è già del testo.
+Con `SPLIT_THINKING=false` Open WebUI unisce tutti i ragionamenti in un solo blocco in cima alla
+risposta, perché tratta così `reasoning_content` quando c'è già del testo.
 
-In entrambi i casi ragionamenti, box e annunci non tornano al modello nei turni
-successivi: se un client li rimanda nella cronologia, il proxy li toglie.
+Ragionamenti, box, annunci e frasi di attesa non tornano al modello nei turni successivi: se un
+client li rimanda nella cronologia, il proxy li toglie.
 
 ## Annunci dei tool
 
-Il proxy annuncia l'uso di un tool con frasi brevi e naturali, adatte alle conversazioni vocali: per
-esempio «Cerco tra i contatti...» o «Verifico se conosco il contatto...» al posto del nome del tool.
+Con `TOOL_ANNOUNCEMENTS=true` il proxy annuncia l'uso di un tool con frasi brevi e naturali,
+adatte alle conversazioni vocali: per esempio «Cerco tra i contatti...» o «Verifico se conosco il
+contatto...» al posto del nome del tool. Con `false` (default) le frasi non vengono nemmeno generate.
 
 - **Generazione una volta sola.** Quando il proxy si collega al server MCP, chiede allo stesso modello
   (llama.cpp) 5 frasi per ogni tool, partendo da titolo e descrizione. La generazione avviene in
@@ -431,7 +436,8 @@ messaggio successivo dell'utente viene rielaborato per intero. Succede solo la p
 ## Frasi di attesa
 
 Quando ragionamenti lunghi e tool si susseguono, la chat può restare a lungo senza testo e sembrare
-bloccata (con un assistente vocale: silenzio). Per questo il proxy scrive una frase di attesa dopo
+bloccata (con un assistente vocale: silenzio). Con `PROGRESS_PHRASES=true` il proxy scrive una
+frase di attesa dopo
 `PROGRESS_FIRST_SECONDS` secondi senza testo visibile (default 10), poi una ogni `PROGRESS_EVERY_SECONDS`
 (default 20) finché il silenzio continua:
 
@@ -462,12 +468,48 @@ Ancora qualche secondo...
   ```
   `progress_phrases.json` è escluso da git, quindi gli aggiornamenti non lo toccano. Un altro percorso si
   indica con `PROGRESS_PHRASES_FILE`.
-- Con `SEND_CHAT_MARKDOWN=true` la frase chiude il blocco `<think>` in corso, così resta visibile.
+- Con `SPLIT_THINKING=true` la frase chiude il blocco `<think>` in corso, così resta visibile; il
+  ragionamento riprende in un blocco nuovo sotto la frase.
 - Le frasi non tornano al modello: non vengono salvate nella sua risposta e, se un client le rimanda
   nella cronologia, il proxy le toglie.
 - Nei momenti senza frasi il proxy invia dei keepalive SSE invisibili (anche mentre llama.cpp elabora un
   prompt lungo), per evitare timeout del client o del reverse proxy.
-- `PROGRESS_FIRST_SECONDS=0` disattiva le frasi.
+- `PROGRESS_PHRASES=false` (default) disattiva le frasi.
+
+## Nome del modello
+
+`MODEL_NAME` (default `Alexa`) sostituisce il nome del modello presentato ai client: in `/v1/models` (e `/models`), nel
+campo `model` delle risposte e nel nome mostrato dall'interfaccia web di llama.cpp (`/props`). Quando
+un client chiede quel nome, il proxy lo traduce nel modello di llama.cpp (il primo di `/v1/models`).
+Vuoto (`MODEL_NAME=`) = il nome di llama.cpp. Vale con le funzioni del proxy attive: l'inoltro puro
+(`ENABLE_PROXY_FEATURES=false`) non modifica nulla.
+
+## Stato del contesto (tool `context_status`)
+
+Il proxy espone al modello il tool `context_status` («Stato del contesto»), accanto a
+`compact_memory`. Il modello lo usa quando l'utente chiede quanta memoria resta, o prima di operazioni
+che produrranno risultati grandi. Restituisce per esempio:
+
+```
+Contesto usato: 18450 token su 65536 (28%), liberi 47086 token.
+Compattazione automatica oltre 80% (52428 token): mancano 33978 token.
+Nessuna parte della conversazione è stata ancora riassunta.
+Messaggi nel contesto: 24. File aperti dai tool ancora interi: 2 (restano interi gli ultimi 3, i precedenti diventano il loro percorso).
+```
+
+`ENABLE_CONTEXT_TOOL=0` lo toglie.
+
+## Interfaccia web di llama.cpp
+
+Il proxy inoltra a llama.cpp tutto ciò che non gestisce, compresa la sua interfaccia web: basta aprire
+`http://IP-DEL-PROXY:8081/` (o l'indirizzo di nginx). Le chat fatte da lì passano dal proxy, quindi
+hanno system prompt, tool MCP, history e compattazione, e il ragionamento è mostrato in modo nativo.
+
+- Con `PROXY_API_KEYS` impostata la pagina si apre senza chiave (come fa llama.cpp con i suoi file
+  statici); la chiave va inserita nelle impostazioni dell'interfaccia (API Key) e vale per le richieste.
+- Funzioni dell'interfaccia che usano endpoint propri di llama.cpp (es. i tool integrati con
+  `--tools`) vengono inoltrate così come sono; i tool inviati dall'interfaccia con le richieste di
+  chat sono scartati, come per gli altri client: il modello usa i tool MCP del proxy.
 
 ## Attivare o disattivare il ragionamento
 

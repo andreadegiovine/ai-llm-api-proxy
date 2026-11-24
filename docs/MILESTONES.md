@@ -337,13 +337,21 @@ _2026-11-20_
 - [x] Dopo `PROGRESS_FIRST_SECONDS` (10) secondi senza testo visibile una frase di attesa in chat, poi una ogni `PROGRESS_EVERY_SECONDS` (20); i ragionamenti non contano come testo visibile (non vengono letti dagli assistenti vocali)
 - [x] Frasi per fase (attesa, risultati, ragionamento, preparazione, strumento) più generiche, scelte senza ripetere l'ultima e preferendo quelle non ancora usate; `progress_phrases.example.json`, personalizzabili in `progress_phrases.json` (escluso da git) o con `PROGRESS_PHRASES_FILE`
 - [x] Frasi anche mentre llama.cpp elabora senza inviare dati (stream letto con timeout) e durante la compattazione; keepalive SSE nei momenti senza frasi
-- [x] Con `SEND_CHAT_MARKDOWN=true` la frase chiude il blocco `<think>` in corso
+- [x] Con i ragionamenti come `<think>` (dalla M36 `SPLIT_THINKING=true`) la frase chiude il blocco in corso
 - [x] Le frasi non tornano al modello: non salvate nella risposta, tolte dalla cronologia rimandata dal client
 
 ### M35 · Immagini dei tool visibili in Open WebUI
 _2026-11-21_
 
 - [x] Immagini restituite dai tool mostrate all'utente sotto il box del tool (attributo `files` di `<details type="tool_calls">`, come fa Open WebUI quando esegue i tool da solo) con `SEND_CHAT_MARKDOWN=true`, anche con `TOOL_IMAGES=false`
+
+### M36 · Cosa vede il client, nome del modello, stato del contesto, interfaccia di llama.cpp
+_2026-11-24_
+
+- [x] Variabili indipendenti per ciò che vede il client, di default solo il ragionamento: `THINKING` (`true`, campo standard `reasoning_content`), `SPLIT_THINKING` (`false`, ogni ragionamento come `<think>` separato), `CHAT_MARKDOWN` (`false`, box dei tool che sostituiscono quelli nativi di Open WebUI), `TOOL_ANNOUNCEMENTS` (`false`, frase di inizio uso dei tool e avvisi del proxy; senza, le frasi non vengono generate), `PROGRESS_PHRASES` (`false`). Sostituiscono `SEND_CHAT_MARKDOWN`, che univa ragionamenti `<think>` e box: i vecchi nomi sono ignorati, con un avviso nel log
+- [x] `MODEL_NAME` (default `Alexa`): nome del modello presentato ai client in `/v1/models`, `/models`, `/props` e nelle risposte; tradotto nel modello di llama.cpp nelle richieste
+- [x] Tool `context_status` («Stato del contesto»): token usati, contesto massimo, spazio libero, soglia di compattazione, riassunto, messaggi e file aperti interi (`ENABLE_CONTEXT_TOOL`)
+- [x] Interfaccia web di llama.cpp erogata dal proxy: inoltro con le intestazioni di compressione e cache (prima la pagina compressa arrivava illeggibile), file statici senza API key, metodi HEAD e PATCH
 
 ---
 

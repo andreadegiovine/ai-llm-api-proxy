@@ -473,7 +473,8 @@ Ancora qualche secondo...
 - Le frasi non tornano al modello: non vengono salvate nella sua risposta e, se un client le rimanda
   nella cronologia, il proxy le toglie.
 - Nei momenti senza frasi il proxy invia dei keepalive SSE invisibili (anche mentre llama.cpp elabora un
-  prompt lungo), per evitare timeout del client o del reverse proxy.
+  prompt lungo), per evitare timeout del client o del reverse proxy: con l'intervallo chiesto dal client in
+  `sse_ping_interval`, altrimenti ogni 15 secondi.
 - `PROGRESS_PHRASES=false` (default) disattiva le frasi.
 
 ## Nome del modello
@@ -507,6 +508,13 @@ hanno system prompt, tool MCP, history e compattazione, e il ragionamento è mos
 
 - Con `PROXY_API_KEYS` impostata la pagina si apre senza chiave (come fa llama.cpp con i suoi file
   statici); la chiave va inserita nelle impostazioni dell'interfaccia (API Key) e vale per le richieste.
+- L'interfaccia considera interrotto uno stream da cui non arriva nulla (per esempio quando si torna sulla
+  scheda dopo più di 3 secondi di silenzio) e chiede a llama.cpp di riprenderlo: una ripresa che, con il
+  proxy di mezzo, non può riuscire («Stream connection lost and could not be resumed»). Per questo il
+  proxy invia i keepalive SSE con l'intervallo chiesto dal client in `sse_ping_interval` (l'interfaccia
+  chiede 1 secondo; senza richiesta ogni 15 secondi), in tutte le attese: elaborazione del prompt, tool,
+  compattazione, ragionamento non inviato al client. Restano possibili interruzioni reali della
+  connessione, che il proxy non sa riprendere.
 - Funzioni dell'interfaccia che usano endpoint propri di llama.cpp (es. i tool integrati con
   `--tools`) vengono inoltrate così come sono; i tool inviati dall'interfaccia con le richieste di
   chat sono scartati, come per gli altri client: il modello usa i tool MCP del proxy.

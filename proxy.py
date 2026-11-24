@@ -121,7 +121,7 @@ HISTORY_CHAT_ID_HEADER = os.getenv("HISTORY_CHAT_ID_HEADER", "X-OpenWebUI-Chat-I
 # Immagini e audio restituiti dai tool passati al modello: false per i modelli che non li accettano
 TOOL_IMAGES = os.getenv("TOOL_IMAGES", "true").strip().lower() in ("1", "true", "yes", "on")
 TOOL_AUDIO = os.getenv("TOOL_AUDIO", "true").strip().lower() in ("1", "true", "yes", "on")
-KEEPALIVE_SECONDS = 15
+KEEPALIVE_SECONDS = 15  # intervallo dei keepalive SSE se il client non chiede sse_ping_interval
 # Frasi di attesa (vedi progress.py): file vuoto = progress_phrases.json nella cartella del proxy,
 # altrimenti progress_phrases.example.json
 PROGRESS_PHRASES_FILE = os.getenv("PROGRESS_PHRASES_FILE", "")
@@ -1234,8 +1234,27 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
         in_think, need_sep = False, False
         return "\n</think>\n\n"
 
+    # Keepalive SSE (": keepalive") quando al client non arriva nulla: con l'intervallo che chiede il client
+    # (sse_ping_interval, es. 1 secondo l'interfaccia web di llama.cpp, che considera interrotto uno stream
+    # silenzioso), altrimenti ogni KEEPALIVE_SECONDS. Evitano anche i timeout di client e reverse proxy.
+    try:
+        ping = float(body.get("sse_ping_interval") or 0)
+    except (TypeError, ValueError):
+        ping = 0
+    ping = max(ping, 0.5) if ping > 0 else KEEPALIVE_SECONDS
+    last_out = time.monotonic()
+
+    def keepalive() -> str:
+        """Keepalive se al client non arriva nulla da almeno `ping` secondi, altrimenti ""."""
+        nonlocal last_out
+        if time.monotonic() - last_out < ping - 0.05:
+            return ""
+        last_out = time.monotonic()
+        return ": keepalive\n\n"
+
     def chunk(delta, finish=None, extra=None):
-        nonlocal role_sent
+        nonlocal role_sent, last_out
+        last_out = time.monotonic()
         if delta.get("content"):
             sent.append(delta["content"])
         if not role_sent:
@@ -1262,7 +1281,7 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
         return chunk({"content": prefix + status_line(phrase)})
 
     def tick_timeout() -> float:
-        return min(progress_timer.wait(), KEEPALIVE_SECONDS)
+        return max(min(progress_timer.wait(), ping - (time.monotonic() - last_out)), 0.05)
 
     async def waiting(task, phase):
         """Mentre `task` lavora: frasi di attesa e keepalive SSE (evita timeout lato client/reverse proxy)."""
@@ -1270,8 +1289,10 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
             done, _ = await asyncio.wait({task}, timeout=tick_timeout())
             if done:
                 return
-            phrase = progress_timer.due(phase)
-            yield progress_chunk(phrase) if phrase else ": keepalive\n\n"
+            if phrase := progress_timer.due(phase):
+                yield progress_chunk(phrase)
+            elif ka := keepalive():
+                yield ka
 
     def error(msg, code=500):
         return sse({"error": {"message": msg, "code": code}}) + DONE
@@ -1314,9 +1335,9 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
                 async for line in with_ticks(r.aiter_lines(), tick_timeout):
                     if phrase := progress_timer.due(phase):
                         yield progress_chunk(phrase)
+                    if ka := keepalive():  # anche mentre llama.cpp invia dati che non arrivano al client
+                        yield ka
                     if line is None:  # nessun dato da llama.cpp (es. elaborazione di un prompt lungo)
-                        if not phrase:
-                            yield ": keepalive\n\n"
                         continue
                     if line.startswith("error:"):
                         yield error(line[6:].strip())

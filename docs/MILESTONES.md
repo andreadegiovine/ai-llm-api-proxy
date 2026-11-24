@@ -353,6 +353,13 @@ _2026-11-24_
 - [x] Tool `context_status` («Stato del contesto»): token usati, contesto massimo, spazio libero, soglia di compattazione, riassunto, messaggi e file aperti interi (`ENABLE_CONTEXT_TOOL`)
 - [x] Interfaccia web di llama.cpp erogata dal proxy: inoltro con le intestazioni di compressione e cache (prima la pagina compressa arrivava illeggibile), file statici senza API key, metodi HEAD e PATCH
 
+### M37 · Keepalive con l'intervallo chiesto dal client
+_2026-11-24_
+
+- [x] I keepalive SSE seguono `sse_ping_interval` della richiesta (l'interfaccia web di llama.cpp chiede 1 secondo), altrimenti ogni 15 secondi; partono solo se al client non arriva nulla per quell'intervallo, in tutte le attese (prompt, tool, compattazione, ragionamento non inviato)
+- [x] Obiettivo: evitare «Stream connection lost and could not be resumed» nell'interfaccia di llama.cpp, che considera interrotto uno stream silenzioso e prova una ripresa che con il proxy non può riuscire
+- [ ] Ripresa dello stream gestita dal proxy (`GET /v1/stream`, `X-Conversation-Id`), per le interruzioni reali della connessione
+
 ---
 
 ## Prossimi passi

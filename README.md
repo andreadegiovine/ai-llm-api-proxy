@@ -132,6 +132,7 @@ quindi un `git pull` non sovrascrive la configurazione locale.
 | `compact_tool.py` | compattazione della memoria e tool `compact_memory` |
 | `file_refs.py` | file aperti dai tool sostituiti dal loro percorso |
 | `progress.py` | frasi di attesa durante ragionamenti e tool lunghi |
+| `streams.py` | ripresa degli stream interrotti (protocollo dell'interfaccia web di llama.cpp) |
 | `progress_phrases.example.json` | frasi di attesa di default, da copiare in `progress_phrases.json` per personalizzarle |
 | `.env.example` | modello della configurazione, da copiare in `.env` |
 | `system_prompt.example.txt` | modello del system prompt, da copiare in `system_prompt.txt` |
@@ -508,13 +509,19 @@ hanno system prompt, tool MCP, history e compattazione, e il ragionamento è mos
 
 - Con `PROXY_API_KEYS` impostata la pagina si apre senza chiave (come fa llama.cpp con i suoi file
   statici); la chiave va inserita nelle impostazioni dell'interfaccia (API Key) e vale per le richieste.
-- L'interfaccia considera interrotto uno stream da cui non arriva nulla (per esempio quando si torna sulla
-  scheda dopo più di 3 secondi di silenzio) e chiede a llama.cpp di riprenderlo: una ripresa che, con il
-  proxy di mezzo, non può riuscire («Stream connection lost and could not be resumed»). Per questo il
-  proxy invia i keepalive SSE con l'intervallo chiesto dal client in `sse_ping_interval` (l'interfaccia
-  chiede 1 secondo; senza richiesta ogni 15 secondi), in tutte le attese: elaborazione del prompt, tool,
-  compattazione, ragionamento non inviato al client. Restano possibili interruzioni reali della
-  connessione, che il proxy non sa riprendere.
+- **Ripresa degli stream.** Se la connessione si interrompe (rete, telefono in standby, pagina
+  ricaricata), l'interfaccia chiede di riprendere la risposta dal punto in cui era arrivata. Il proxy
+  gestisce lo stesso protocollo di llama-server (`POST /v1/streams/lookup`, `GET /v1/stream`,
+  `DELETE /v1/stream`): per le richieste con l'intestazione `X-Conversation-Id`, che l'interfaccia invia
+  sempre, produce la risposta in background e ne conserva i byte (al massimo 4 MB, per 5 minuti dopo la
+  fine). Se il client si disconnette la risposta continua fino alla fine e viene salvata nel database
+  history; riaprendo la conversazione l'interfaccia la ritrova. Il tasto Stop (`DELETE /v1/stream`)
+  interrompe davvero la risposta, giri di tool compresi, e salva la parte prodotta. Gli altri client
+  (senza `X-Conversation-Id`) funzionano come prima.
+- **Keepalive.** L'interfaccia considera interrotto uno stream da cui non arriva nulla per qualche
+  secondo: il proxy invia i keepalive SSE con l'intervallo chiesto dal client in `sse_ping_interval`
+  (l'interfaccia chiede 1 secondo; senza richiesta ogni 15 secondi), in tutte le attese: elaborazione
+  del prompt, tool, compattazione, ragionamento non inviato al client.
 - Funzioni dell'interfaccia che usano endpoint propri di llama.cpp (es. i tool integrati con
   `--tools`) vengono inoltrate così come sono; i tool inviati dall'interfaccia con le richieste di
   chat sono scartati, come per gli altri client: il modello usa i tool MCP del proxy.

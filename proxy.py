@@ -54,6 +54,7 @@ except ImportError:  # mcp 1.x
 import compact_tool
 import file_refs
 import progress
+from streams import StreamManager
 from announcements import AnnounceTracker, Announcer
 from compact_tool import Compactor
 from history import HistoryDB, Session
@@ -438,9 +439,12 @@ async def lifespan(app):
                 history = HistoryDB(HISTORY_DB, HISTORY_RETENTION_DAYS, user_key)
             except Exception as e:  # noqa: BLE001  senza database il proxy funziona comunque
                 log.error("database history non disponibile (%s: %s): continuo senza history", HISTORY_DB, e)
+        streams = StreamManager()
+        streams.start()
         state.update(http=http, mcp=mcp, compactor=Compactor(http), system_prompt=load_system_prompt(),
-                     history=history)
+                     history=history, streams=streams)
         yield
+        await streams.stop()
         await mcp.stop()
 
 
@@ -1030,7 +1034,7 @@ class StreamAccumulator:
         return out
 
 
-async def forward_chat(raw: dict, request_id: str):
+async def forward_chat(raw: dict, request_id: str, conv_header: str | None = None):
     """Inoltro puro (ENABLE_PROXY_FEATURES=false): la richiesta va a llama.cpp senza modifiche e la risposta
     torna al client così com'è, anche in streaming."""
     http: httpx.AsyncClient = state["http"]
@@ -1044,7 +1048,8 @@ async def forward_chat(raw: dict, request_id: str):
         log_exchange("llama_response", request_id, {"status": r.status_code, "risposta": payload})
         return Response(r.content, r.status_code, media_type=r.headers.get("content-type"))
 
-    r = await http.send(http.build_request("POST", "/v1/chat/completions", json=raw), stream=True)
+    headers = {STREAM_ID_HEADER: conv_header} if conv_header else None  # ripresa dello stream gestita da llama.cpp
+    r = await http.send(http.build_request("POST", "/v1/chat/completions", json=raw, headers=headers), stream=True)
 
     async def relay():
         acc, buf = StreamAccumulator(), b""
@@ -1070,7 +1075,7 @@ async def chat(req: Request):
     request_id = uuid.uuid4().hex[:12]
     log_exchange("client_request", request_id, raw)
     if not ENABLE_PROXY_FEATURES:
-        return await forward_chat(raw, request_id)
+        return await forward_chat(raw, request_id, req.headers.get(STREAM_ID_HEADER))
     if MODEL_NAME and raw.get("model") == MODEL_NAME:  # nome presentato ai client -> modello di llama.cpp
         if real := await llama_model_id():
             raw["model"] = real
@@ -1079,9 +1084,11 @@ async def chat(req: Request):
     body, stream, include_usage, client_names = prepare_body(raw)
     session = open_session(raw.get("messages") or [], req.headers.get(HISTORY_CHAT_ID_HEADER))
     if stream:
-        return StreamingResponse(chat_stream(body, session, client_names, include_usage, request_id),
-                                 media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        source = chat_stream(body, session, client_names, include_usage, request_id)
+        if key := req.headers.get(STREAM_ID_HEADER):  # stream riprendibile (interfaccia web di llama.cpp)
+            # la risposta viene prodotta in background nel buffer della sessione e il client la legge da lì
+            source = (await state["streams"].start_stream(key, source)).read(0)
+        return StreamingResponse(source, media_type="text/event-stream", headers=SSE_HEADERS)
     return await chat_once(body, session, client_names, request_id)
 
 
@@ -1463,6 +1470,66 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
             yield chunk({"content": ("\n\n" if need_sep else "") + boxes + "\n\n"})
             need_sep = False
             progress_timer.visible()
+
+
+# ====================================================================== ripresa degli stream
+STREAM_ID_HEADER = "X-Conversation-Id"
+SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
+def llama_error(status: int, message: str, kind: str = "invalid_request_error") -> JSONResponse:
+    """Errore nello stesso formato di llama-server."""
+    return JSONResponse({"error": {"code": status, "message": message, "type": kind}}, status_code=status)
+
+
+@app.get("/v1/stream")
+async def stream_get(req: Request):
+    """Ripresa di uno stream (vedi streams.py): i byte da `from` in poi, poi quelli nuovi."""
+    if not ENABLE_PROXY_FEATURES:
+        return await passthrough("v1/stream", req)
+    key = req.query_params.get("conv_id")
+    if not key:
+        return llama_error(400, "Missing conversation id in path")
+    session = state["streams"].get(key)
+    if session is None:
+        return llama_error(404, "Stream not found or expired", "not_found_error")
+    try:
+        start = int(req.query_params.get("from") or 0)
+        if start < 0:
+            raise ValueError
+    except ValueError:
+        return llama_error(400, "Invalid 'from' offset")
+    if start < session.dropped:
+        return llama_error(400, "Stream offset lost, please restart")
+    log.info("ripresa dello stream %s dal byte %d (%d byte disponibili, %s)", key, start, session.total,
+             "finito" if session.done else "in corso")
+    return StreamingResponse(session.read(start), media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+@app.post("/v1/streams/lookup")
+async def streams_lookup(req: Request):
+    """Stream esistenti per le conversazioni indicate (finiti o in corso)."""
+    if not ENABLE_PROXY_FEATURES:
+        return await passthrough("v1/streams/lookup", req)
+    try:
+        body = await req.json()
+    except ValueError as e:
+        return llama_error(400, f"invalid body: {e}")
+    ids = [i for i in (body.get("conversation_ids") or []) if isinstance(i, str) and i] \
+        if isinstance(body, dict) and isinstance(body.get("conversation_ids"), list) else []
+    return JSONResponse(state["streams"].lookup(ids))
+
+
+@app.delete("/v1/stream")
+async def stream_delete(req: Request):
+    """Annulla uno stream (tasto Stop): la risposta si ferma e la parte prodotta viene salvata."""
+    if not ENABLE_PROXY_FEATURES:
+        return await passthrough("v1/stream", req)
+    key = req.query_params.get("conv_id")
+    if not key:
+        return llama_error(400, "Missing conversation id in path")
+    await state["streams"].cancel(key)
+    return Response(status_code=204, media_type="application/json")
 
 
 # ====================================================================== nome del modello

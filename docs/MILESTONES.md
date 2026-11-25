@@ -358,7 +358,16 @@ _2026-11-24_
 
 - [x] I keepalive SSE seguono `sse_ping_interval` della richiesta (l'interfaccia web di llama.cpp chiede 1 secondo), altrimenti ogni 15 secondi; partono solo se al client non arriva nulla per quell'intervallo, in tutte le attese (prompt, tool, compattazione, ragionamento non inviato)
 - [x] Obiettivo: evitare «Stream connection lost and could not be resumed» nell'interfaccia di llama.cpp, che considera interrotto uno stream silenzioso e prova una ripresa che con il proxy non può riuscire
-- [ ] Ripresa dello stream gestita dal proxy (`GET /v1/stream`, `X-Conversation-Id`), per le interruzioni reali della connessione
+- [x] Ripresa dello stream gestita dal proxy: vedi M38
+
+### M38 · Ripresa degli stream interrotti
+_2026-11-25_
+
+- [x] `streams.py`: stesso protocollo di llama-server per l'interfaccia web di llama.cpp: `POST /v1/streams/lookup` (`conversation_ids` → `conversation_id`, `is_done`, `total_bytes`, `started_at`, `completed_at`), `GET /v1/stream?conv_id=&from=` (byte da `from` in poi, poi dal vivo), `DELETE /v1/stream` (204), errori 400/404 nello stesso formato
+- [x] Richieste di chat in streaming con `X-Conversation-Id`: risposta prodotta in background in un buffer (al massimo 4 MB, 5 minuti dopo la fine, pulizia ogni minuto) da cui legge il client; con il client disconnesso la risposta continua e viene salvata nel database
+- [x] Stop (`DELETE`): a differenza di llama-server interrompe davvero la risposta, giri di tool compresi, e salva la parte prodotta
+- [x] Inoltro puro: gli endpoint di ripresa vanno a llama.cpp e il proxy gli inoltra `X-Conversation-Id`
+- [x] Risolve «Stream connection lost and could not be resumed» (prima `GET /v1/stream` arrivava a llama.cpp, che rispondeva 404)
 
 ---
 

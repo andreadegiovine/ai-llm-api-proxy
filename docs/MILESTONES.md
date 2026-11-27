@@ -369,6 +369,15 @@ _2026-11-25_
 - [x] Inoltro puro: gli endpoint di ripresa vanno a llama.cpp e il proxy gli inoltra `X-Conversation-Id`
 - [x] Risolve «Stream connection lost and could not be resumed» (prima `GET /v1/stream` arrivava a llama.cpp, che rispondeva 404)
 
+### M39 · Tasto Stop: tool annullati e turno salvato
+_2026-11-27_
+
+- [x] Dai test: con lo Stop di Open WebUI (connessione chiusa) durante un tool, l'agente si fermava ma il tool continuava fino alla fine (es. l'email partiva) e il turno non veniva salvato: al turno successivo il modello non sapeva che il tool era stato eseguito
+- [x] Stop durante un tool: la chiamata MCP viene annullata (il server riceve `notifications/cancelled`); nella cronologia la chiamata con «strumento interrotto dall'utente… potrebbe essere stata eseguita in tutto o in parte», i tool già conclusi con il loro risultato
+- [x] Turno interrotto sempre salvato (messaggio dell'utente, chiamate, risultati, testo parziale) con la nota «(Risposta interrotta dall'utente con il tasto Stop…)»
+- [x] Stop durante una compattazione: compattazione annullata
+- [x] Vale per lo Stop di Open WebUI (connessione chiusa) e per `DELETE /v1/stream` dell'interfaccia di llama.cpp
+
 ---
 
 ## Prossimi passi

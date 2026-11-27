@@ -667,17 +667,52 @@ def compact_notice(info) -> str | None:
     return None
 
 
+class ToolRun:
+    """Stato dei tool di un giro, condiviso con chi li attende: serve a registrare i tool interrotti."""
+
+    def __init__(self):
+        self.results: list[str] = []  # risultati dei tool già conclusi, nell'ordine delle chiamate
+        self.recorded = False          # chiamate e risultati già aggiunti alla sessione (Stop)
+
+
+TOOL_INTERRUPTED = ("ERRORE: strumento interrotto dall'utente (tasto Stop) prima di restituire il risultato: "
+                    "l'operazione potrebbe essere stata eseguita in tutto o in parte.")
+INTERRUPTED_NOTE = "(Risposta interrotta dall'utente con il tasto Stop: l'operazione non è stata completata.)"
+
+
+def record_interrupted_tools(session: Session, assistant_msg: dict, calls: list[dict], run: ToolRun):
+    """Stop durante i tool: la chiamata resta nella cronologia, con i risultati dei tool già conclusi e
+    l'interruzione per gli altri, così al turno successivo il modello sa cosa è stato fatto."""
+    if run.recorded:
+        return
+    run.recorded = True
+    session.add(assistant_msg)
+    for i, c in enumerate(calls):
+        session.add({"role": "tool", "tool_call_id": c["id"],
+                     "content": run.results[i] if i < len(run.results) else TOOL_INTERRUPTED})
+    log.info("tool interrotti dall'utente: %s", ", ".join(c["function"]["name"] for c in calls[len(run.results):]))
+
+
+def mark_interrupted(session: Session):
+    """Chiude il turno interrotto: testo parziale (se c'è) e una nota per il modello."""
+    text = session.draft.strip()
+    session.draft = ""
+    session.add({"role": "assistant", "content": (text + "\n\n" if text else "") + INTERRUPTED_NOTE})
+
+
 class ToolResults(list):
     """Risultati dei tool, nell'ordine delle chiamate; `images` = immagini restituite da ogni chiamata."""
     images: list[list[str]]
 
 
-async def execute_server_tools(body: dict, session: Session, assistant_msg: dict, calls: list[dict]) -> ToolResults:
+async def execute_server_tools(body: dict, session: Session, assistant_msg: dict, calls: list[dict],
+                               run: ToolRun | None = None) -> ToolResults:
     """Esegue i tool lato proxy, aggiunge alla sessione la chiamata e i risultati
     e restituisce i risultati, nello stesso ordine delle chiamate."""
     compactor: Compactor = state["compactor"]
     model = body.get("model")
-    results, media, images = [], ToolMedia(), []
+    run = run or ToolRun()
+    results, media, images = run.results, ToolMedia(), []
     for c in calls:
         images.append([])
         name = c["function"]["name"]
@@ -713,6 +748,10 @@ async def execute_server_tools(body: dict, session: Session, assistant_msg: dict
     results = await compactor.cap_tool_results(
         results, system_messages(session) + [assistant_msg], body.get("tools"), model,
         reserve=body.get("max_tokens") or body.get("max_completion_tokens"), media=len(media.parts))
+    if run.recorded:  # Stop arrivato mentre si limitavano i risultati: già registrati
+        out = ToolResults(results)
+        out.images = images
+        return out
     session.add(assistant_msg)
     for c, r in zip(calls, results):
         session.add({"role": "tool", "tool_call_id": c["id"], "content": r})
@@ -1207,13 +1246,24 @@ async def chat_stream(body, session: Session, client_names, include_usage, reque
     e continua lo stesso flusso SSE con il giro successivo. A fine risposta (o se il client si
     disconnette dopo aver ricevuto qualcosa) il turno viene salvato nel database history."""
     sent: list[str] = []  # testo inviato al client, per riconoscere la conversazione al turno successivo
+    inner = _chat_stream(body, session, client_names, include_usage, sent, request_id)
+    interrupted = False
     try:
-        async for out in _chat_stream(body, session, client_names, include_usage, sent, request_id):
+        async for out in inner:
             yield out
+    except (GeneratorExit, asyncio.CancelledError):  # Stop: client disconnesso o DELETE /v1/stream
+        interrupted = True
+        raise
     finally:
-        if sent or session.pending[1:]:
+        if interrupted:
+            with contextlib.suppress(BaseException):
+                await inner.aclose()  # annulla il tool o la compattazione in corso e registra i tool interrotti
+            if not session.saved:
+                mark_interrupted(session)
+                log.info("risposta interrotta dall'utente (Stop)")
+        if interrupted or sent or session.pending[1:]:
             save_session(session)
-        log_exchange("client_response", request_id, {"content": "".join(sent)})
+        log_exchange("client_response", request_id, {"content": "".join(sent), "interrotta": interrupted})
 
 
 async def _chat_stream(body, session: Session, client_names, include_usage, sent: list[str], request_id: str = ""):
@@ -1319,8 +1369,12 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
 
         phase = "risultati" if rnd else "attesa"  # fase per le frasi di attesa
         prep = asyncio.create_task(prepare_round(body, session))  # può includere una compattazione
-        async for out in waiting(prep, phase):
-            yield out
+        try:
+            async for out in waiting(prep, phase):
+                yield out
+        except (GeneratorExit, asyncio.CancelledError):  # Stop: anche la compattazione si ferma
+            prep.cancel()
+            raise
         if notice := compact_notice(prep.result()):
             if note := status_chunk(notice):
                 yield note
@@ -1455,10 +1509,17 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
             if note := status_chunk(phrase):
                 yield note
         tools_done += len(server)
-        task = asyncio.create_task(execute_server_tools(
-            body, session, assistant_tool_message("".join(text_parts), server, "".join(thought_parts)), server))
-        async for out in waiting(task, "strumento"):
-            yield out
+        assistant = assistant_tool_message("".join(text_parts), server, "".join(thought_parts))
+        run = ToolRun()
+        task = asyncio.create_task(execute_server_tools(body, session, assistant, server, run))
+        try:
+            async for out in waiting(task, "strumento"):
+                yield out
+        except (GeneratorExit, asyncio.CancelledError):  # Stop durante i tool
+            if not task.done():
+                task.cancel()  # la chiamata MCP viene annullata: il server riceve notifications/cancelled
+                record_interrupted_tools(session, assistant, server, run)
+            raise
         if task.exception():
             log.exception("errore nell'esecuzione dei tool", exc_info=task.exception())
             yield error(f"errore nell'esecuzione dei tool: {task.exception()}")

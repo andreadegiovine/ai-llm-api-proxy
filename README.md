@@ -526,6 +526,27 @@ hanno system prompt, tool MCP, history e compattazione, e il ragionamento è mos
   `--tools`) vengono inoltrate così come sono; i tool inviati dall'interfaccia con le richieste di
   chat sono scartati, come per gli altri client: il modello usa i tool MCP del proxy.
 
+## Tasto Stop
+
+Open WebUI ferma una risposta chiudendo la connessione verso il proxy, mentre l'interfaccia web di
+llama.cpp manda `DELETE /v1/stream`. In entrambi i casi il proxy ferma l'agente:
+
+- **Nessun altro giro:** la generazione in corso su llama.cpp si interrompe e non partono altri tool.
+- **Tool in esecuzione annullato:** il proxy annulla la chiamata e il server MCP riceve
+  `notifications/cancelled` (con i server che lo gestiscono il tool si ferma). Nella cronologia la
+  chiamata resta con il risultato «strumento interrotto dall'utente (tasto Stop)… l'operazione potrebbe
+  essere stata eseguita in tutto o in parte»; i tool dello stesso giro già conclusi conservano il loro
+  risultato.
+- **Turno salvato sempre** nel database history: messaggio dell'utente, ragionamenti, chiamate e
+  risultati dei tool, testo parziale e la nota «(Risposta interrotta dall'utente con il tasto Stop…)».
+  Al turno successivo il modello sa cosa è già stato fatto e che è stato fermato, e non ripete per
+  errore un'operazione già eseguita.
+- **Compattazione:** se lo Stop arriva durante una compattazione, anche questa viene annullata.
+
+Con l'interfaccia di llama.cpp una semplice disconnessione (rete, scheda sospesa) non è uno Stop: la
+risposta continua per poter essere ripresa (vedi [Interfaccia web di llama.cpp](#interfaccia-web-di-llamacpp)).
+Le richieste non in streaming non si possono interrompere: arrivano alla fine del ciclo dei tool.
+
 ## Attivare o disattivare il ragionamento
 
 `ENABLE_THINKING` decide se il modello ragiona (thinking) prima di rispondere:

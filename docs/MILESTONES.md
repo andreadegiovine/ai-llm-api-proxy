@@ -378,6 +378,13 @@ _2026-11-27_
 - [x] Stop durante una compattazione: compattazione annullata
 - [x] Vale per lo Stop di Open WebUI (connessione chiusa) e per `DELETE /v1/stream` dell'interfaccia di llama.cpp
 
+### M40 · Prompt stabile tra le compattazioni, traccia della compattazione, motori diversi da llama.cpp
+_2026-12-15_
+
+- [x] File aperti sostituiti dal percorso solo durante la compattazione (prima a ogni giro, oltre gli ultimi `FILE_KEEP_LAST`): il limite delle sostituzioni è salvato nel database (riga `file_refs`) e riapplicato uguale a ogni richiesta, così tra una compattazione e l'altra il prompt non cambia e il motore riusa la cache. Con strata si vedeva il contesto calare di circa il 5% e il motore rileggere i token a ogni nuovo file aperto
+- [x] Compattazione automatica visibile in chat: con `CHAT_MARKDOWN=true` box «Compattazione della memoria» con l'esito, come gli altri tool; con `TOOL_ANNOUNCEMENTS=true` anche l'avviso (pure quando bastano le sostituzioni dei file)
+- [x] Motori senza gli endpoint di llama.cpp (es. strata): avviso nel log se il contesto non è comunicato (`DEFAULT_N_CTX`), stima dei token corretta con `usage.prompt_tokens` delle risposte, niente più tentativi ripetuti su `/apply-template`
+
 ---
 
 ## Prossimi passi

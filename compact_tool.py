@@ -148,6 +148,13 @@ class Compactor:
         self._toklen: OrderedDict[str, int] = OrderedDict()
         self._input_tokens_ok: bool | None = None
         self._tokenize_ok: bool | None = None
+        self._apply_template_ok: bool | None = None
+        self._nctx_warned = False
+        # Motori senza endpoint di conteggio (es. strata): i token si stimano dalla lunghezza del testo
+        # (3 caratteri per token) e la stima si corregge con i token reali riportati dal motore (usage).
+        self.estimate_ratio = 1.0
+        self._calibrated = False
+        self.estimating = False  # l'ultimo conteggio è una stima
 
     # ------------------------------------------------------------------ info dal server
     async def n_ctx(self, model: str | None = None) -> int:
@@ -169,6 +176,12 @@ class Compactor:
             log.warning("impossibile leggere n_ctx: %s", e)
         if not val:
             val = hit[0] if hit else DEFAULT_N_CTX
+            if not hit and not self._nctx_warned:
+                self._nctx_warned = True
+                log.warning("il motore d'inferenza non comunica il contesto (né /props né /slots): uso "
+                            "DEFAULT_N_CTX=%d. Se il contesto reale è diverso (es. strata avviato con --context 64k) "
+                            "imposta DEFAULT_N_CTX, altrimenti compattazione e spazio per i risultati sono sbagliati",
+                            DEFAULT_N_CTX)
         val = int(val)
         if not hit or hit[0] != val:
             log.info("n_ctx per modello '%s': %d", key or "default", val)
@@ -190,8 +203,8 @@ class Compactor:
                     self._tokenize_ok = False
             except (httpx.HTTPError, ValueError, KeyError):
                 pass
-        if n is None:
-            n = len(text) // 3 + 1
+        if n is None:  # stima: non va in cache, la correzione può cambiare
+            return int((len(text) / 3 + 1) * self.estimate_ratio)
         self._toklen[key] = n
         if len(self._toklen) > 4096:
             self._toklen.popitem(last=False)
@@ -199,6 +212,7 @@ class Compactor:
 
     async def count_tokens(self, messages, tools=None, model=None) -> int:
         payload = {"messages": messages, **({"tools": tools} if tools else {}), **({"model": model} if model else {})}
+        self.estimating = False
         if self._input_tokens_ok is not False:
             try:
                 r = await self.http.post("/v1/chat/completions/input_tokens", json=payload)
@@ -209,16 +223,43 @@ class Compactor:
                     self._input_tokens_ok = False
             except (httpx.HTTPError, ValueError):
                 pass
-        try:
-            r = await self.http.post("/apply-template", json={k: v for k, v in payload.items() if k != "tools"})
-            if r.status_code == 200:
-                n = await self.tok_len(r.json()["prompt"], model)
-                if tools:
-                    n += await self.tok_len(json.dumps(tools, ensure_ascii=False), model)
-                return n
-        except (httpx.HTTPError, ValueError, KeyError):
-            pass
-        return len(json.dumps(payload, ensure_ascii=False)) // 3
+        if self._apply_template_ok is not False and self._tokenize_ok is not False:
+            try:
+                r = await self.http.post("/apply-template", json={k: v for k, v in payload.items() if k != "tools"})
+                if r.status_code == 200:
+                    self._apply_template_ok = True
+                    n = await self.tok_len(r.json()["prompt"], model)
+                    if tools:
+                        n += await self.tok_len(json.dumps(tools, ensure_ascii=False), model)
+                    if self._tokenize_ok:
+                        return n
+                elif r.status_code in (404, 405):
+                    self._apply_template_ok = False
+            except (httpx.HTTPError, ValueError, KeyError):
+                pass
+        self.estimating = True
+        return int(self._raw_estimate(payload) * self.estimate_ratio)
+
+    @staticmethod
+    def _raw_estimate(payload) -> float:
+        return len(json.dumps(payload, ensure_ascii=False)) / 3
+
+    def calibrate(self, messages, tools, model, prompt_tokens: int):
+        """Corregge la stima dei token con i token reali del prompt riportati dal motore (usage.prompt_tokens),
+        quando il motore non offre un endpoint per contarli (es. strata)."""
+        if self._input_tokens_ok is True or self._tokenize_ok is True or not prompt_tokens:
+            return
+        payload = {"messages": messages, **({"tools": tools} if tools else {}), **({"model": model} if model else {})}
+        raw = self._raw_estimate(payload)
+        if raw <= 0:
+            return
+        ratio = min(max(prompt_tokens / raw, 0.2), 5.0)
+        old = self.estimate_ratio
+        self.estimate_ratio = ratio if not self._calibrated else 0.7 * old + 0.3 * ratio
+        if not self._calibrated or abs(self.estimate_ratio - old) > 0.1 * old:
+            log.info("stima dei token corretta con i token reali del motore: fattore %.2f (prompt di %d token)",
+                     self.estimate_ratio, prompt_tokens)
+        self._calibrated = True
 
     # ------------------------------------------------------------------ API usata dal proxy
     async def fit_tokens(self, text: str, max_tokens: int, model: str | None = None, note: str = "") -> str:
@@ -298,11 +339,11 @@ class Compactor:
         if not force and before <= limit:
             return working, info
 
-        if shrink and shrink():
+        if shrink and (detached := shrink()):
             working = self._build(head, summary, conv[k:])
             hashes = _prefix_hashes(conv)
             info["after"] = after = await self.count_tokens(working, tools, model)
-            info["files_detached"] = True
+            info["files_detached"] = detached
             if not force and after <= limit:
                 log.info("compattazione: file aperti sostituiti dal loro percorso, %d -> %d token (n_ctx %d)",
                          before, after, n_ctx)
@@ -354,13 +395,20 @@ class Compactor:
 
     @staticmethod
     def describe(info: dict) -> str:
+        files = info.get("files_detached") or 0
+        files_text = f"file aperti dai tool sostituiti dal loro percorso: {files}" if files else ""
         if info.get("error"):
-            return f"Compattazione non riuscita: {info['error']}"
+            return f"Compattazione non riuscita: {info['error']}" + (f" ({files_text})." if files else "")
         if not info.get("compacted"):
+            if files:
+                return (f"Memoria alleggerita ({files_text}): contesto da {info['before']} a {info['after']} "
+                        f"token su {info['n_ctx']}.")
             return (f"Nessuna compattazione necessaria o possibile: contesto attuale {info['before']} "
                     f"token su {info['n_ctx']}.")
-        return (f"Memoria compattata (messaggi riassunti: {info['summarized']}): contesto da {info['before']} "
-                f"a {info['after']} token su {info['n_ctx']}. Il riassunto è nel messaggio di sistema.")
+        return (f"Memoria compattata (messaggi riassunti: {info['summarized']}"
+                + (f"; {files_text}" if files else "")
+                + f"): contesto da {info['before']} a {info['after']} token su {info['n_ctx']}. "
+                  "Il riassunto è nel messaggio di sistema.")
 
     # ------------------------------------------------------------------ interni
     def build(self, head, summary, tail):

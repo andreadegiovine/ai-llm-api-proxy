@@ -252,8 +252,9 @@ La numerazione di immagini e audio è unica per tutti i tool dello stesso giro, 
 compaiono nei risultati.
 
 **File aperti sostituiti dal loro percorso.** I file aperti dai tool (testi, pagine, immagini)
-occupano contesto a ogni giro. Per questo il proxy tiene interi solo gli ultimi `FILE_KEEP_LAST` file
-aperti (default 3); i precedenti diventano il loro percorso, e il modello li riapre se gli servono di nuovo:
+occupano contesto a ogni giro. Per questo, **durante la compattazione**, il proxy tiene interi solo gli
+ultimi `FILE_KEEP_LAST` file aperti (default 3); i precedenti diventano il loro percorso, e il modello li
+riapre se gli servono di nuovo:
 
 ```
 [Contenuto di src/app.py tolto per risparmiare contesto: se ti serve di nuovo, riaprilo ripetendo la chiamata file_leggi.]
@@ -267,18 +268,17 @@ aperti (default 3); i precedenti diventano il loro percorso, e il modello li ria
   (il tool restituisce una sola immagine e il testo indica un solo percorso o URL d'immagine, es.
   `![...](url)` o un file `.png`, `.jpg`…: nel risultato compare `[immagine 1: percorso]`) e le risorse
   con un indirizzo.
-- **Quando:** quando si apre un file oltre gli ultimi `FILE_KEEP_LAST`, il più vecchio diventa il suo
-  percorso. Se la stessa chiamata viene ripetuta (stesso tool, stessi argomenti), la copia precedente
-  diventa subito il percorso. Nella compattazione il primo passo è sostituire tutti i file aperti: spesso
-  basta a rientrare nella soglia senza riassunto, altrimenti il riassunto riceve i percorsi.
+- **Quando: solo durante la compattazione**, che rielabora comunque tutto il prompt. È il primo passo
+  della compattazione: spesso basta a rientrare nella soglia senza riassunto, altrimenti il riassunto
+  riceve i percorsi. Il punto fino a cui i file sono stati sostituiti viene salvato nel database e
+  riapplicato uguale a ogni richiesta fino alla compattazione successiva: tra una compattazione e l'altra
+  il prompt non cambia mai, così il motore d'inferenza (llama.cpp, strata...) riusa la cache invece di
+  rielaborare i token già letti.
 - **Cosa resta intero:** i risultati dell'ultimo giro (il modello non li ha ancora letti), gli errori, i
   risultati brevi (circa 300 token: di uno screenshot, per esempio, viene tolta solo l'immagine), le
   anteprime di una ricerca (più immagini senza percorso) e le immagini caricate dall'utente.
-- **Database:** conserva sempre i contenuti originali. Le sostituzioni vengono ricalcolate a ogni
-  richiesta nello stesso modo, così il prompt resta stabile tra un turno e l'altro.
-- **Costo:** ogni sostituzione cambia un messaggio già elaborato, quindi llama.cpp rielabora il prompt
-  da quel punto una volta. Con `FILE_KEEP_LAST` più alto le sostituzioni sono più rare.
-- `FILE_KEEP_LAST=-1` disattiva la funzione (anche nella compattazione).
+- **Database:** conserva sempre i contenuti originali, più il limite delle sostituzioni (riga `file_refs`).
+- `FILE_KEEP_LAST=-1` disattiva la funzione.
 
 Limiti:
 - llama.cpp accetta solo testo, immagini e audio (wav e mp3). Degli altri file binari (PDF, archivi,
@@ -314,13 +314,37 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
   `N_CTX_TTL` secondi: se cambi modello o contesto non serve riavviare il proxy.
 - I token vengono contati con `/v1/chat/completions/input_tokens`; sulle versioni che non
   lo hanno si usa `/apply-template` + `/tokenize`, e in ultima istanza una stima.
-- I messaggi recenti restano intatti, quelli vecchi diventano un riassunto aggiunto al system
+- Primo passo: i file aperti dai tool, tranne gli ultimi `FILE_KEEP_LAST`, diventano il loro percorso
+  (vedi [Risultati dei tool](#risultati-dei-tool)). Se basta a scendere sotto la soglia non serve nessun
+  riassunto.
+- Altrimenti i messaggi recenti restano intatti, quelli vecchi diventano un riassunto aggiunto al system
   prompt. Le conversazioni molto lunghe vengono riassunte a blocchi.
+- **Traccia in chat:** con `CHAT_MARKDOWN=true` la compattazione automatica compare come il box di un tool,
+  «Compattazione della memoria», con l'esito (token prima e dopo, messaggi riassunti, file sostituiti);
+  con `TOOL_ANNOUNCEMENTS=true` anche l'avviso «Memoria compattata (… → … token)». Il tool
+  `compact_memory`, quando lo chiama il modello, ha il suo box come gli altri tool.
+- Il prompt cambia solo durante la compattazione: tra una compattazione e l'altra ogni richiesta estende la
+  precedente senza modificarla, e il motore d'inferenza rielabora solo i token nuovi.
 - I ragionamenti non entrano nei riassunti: si riassumono solo il testo dei messaggi e le chiamate
   ai tool, e i blocchi di ragionamento rimandati dai client vengono tolti prima.
 - Per le conversazioni nel database history il riassunto è salvato nel database. Per le richieste
   senza history i riassunti sono tenuti in cache (in memoria) per prefisso di conversazione: il client
   rimanda tutta la cronologia a ogni turno, ma il riassunto viene calcolato una volta sola.
+
+### Motori d'inferenza diversi da llama.cpp (es. strata)
+
+Il proxy funziona con qualunque motore che offra `/v1/chat/completions` in formato OpenAI, per esempio
+[strata](https://github.com/niko1221/strata). Per misurare il contesto però usa endpoint propri di
+llama.cpp (`/props`, `/slots`, `/v1/chat/completions/input_tokens`, `/apply-template`, `/tokenize`) che
+altri motori possono non avere:
+
+- **Contesto massimo:** se il motore non lo comunica, il proxy usa `DEFAULT_N_CTX` (default 8192) e lo
+  segnala nel log all'avvio della prima richiesta. **Imposta `DEFAULT_N_CTX` al contesto con cui avvii il
+  motore** (es. strata con `--context 64k`: `DEFAULT_N_CTX=65536`), altrimenti soglia di compattazione,
+  spazio per i risultati dei tool e `context_status` sono calcolati su un contesto sbagliato.
+- **Conteggio dei token:** senza endpoint di conteggio il proxy stima i token dalla lunghezza del testo e
+  corregge la stima con i token reali che il motore riporta in ogni risposta (`usage.prompt_tokens`);
+  nel log: «stima dei token corretta con i token reali del motore: fattore …».
 
 ## Cosa vede il client
 

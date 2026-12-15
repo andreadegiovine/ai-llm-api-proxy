@@ -8,7 +8,8 @@ conversazione il modello ritrova l'intero scambio, come se usasse llama.cpp dire
 - Ogni nuova conversazione riceve un UUID.
 - `messages`: l'intero scambio in ordine (utente, risposte, ragionamenti, tool call, risultati dei tool,
   immagini dei tool) e i riassunti della compattazione (role = "summary", con `covers_until`: riassume i
-  messaggi con seq < covers_until).
+  messaggi con seq < covers_until) e i limiti delle sostituzioni dei file aperti dai tool (role = "file_refs",
+  con `covers_until`: i file aperti nei messaggi con seq < covers_until vanno al modello come percorso).
 - `turns`: per ogni turno, l'impronta della sequenza dei messaggi dell'utente fino a quel turno
   (`user_chain`). La conversazione si riconosce dai messaggi dell'utente, che il proxy non modifica mai e
   che il client rimanda identici; le risposte dell'assistente si prendono sempre dal database, mai dal
@@ -100,6 +101,7 @@ class Session:
         self.seed, self.seed_chain = seed or [], seed_chain
         self.user_keys = user_keys or []  # messaggi dell'utente fino a questo turno compreso
         self.summary: str | None = None
+        self.files_until = 0  # file aperti nei messaggi con seq < files_until: sostituiti dal percorso
         self.conv: list[dict] = []
         self.transient: list[dict] = []  # messaggi solo per il prossimo giro, mai salvati
         self.pending: list[dict] = []
@@ -114,8 +116,11 @@ class Session:
             covers = 0
             if summaries:
                 self.summary, covers = summaries[-1]["content"], summaries[-1]["covers_until"]
+            refs = [r for r in rows if r["role"] == "file_refs"]
+            if refs:
+                self.files_until = refs[-1]["covers_until"] or 0
             for r in rows:
-                if r["role"] != "summary" and r["seq"] >= covers:
+                if r["role"] not in ("summary", "file_refs") and r["seq"] >= covers:
                     self._track(_row_to_message(r), r["seq"])
             self.next_seq = rows[-1]["seq"] + 1
         for i, m in enumerate(self.seed):  # conversazione mai vista: messaggi del client come punto di partenza
@@ -141,6 +146,18 @@ class Session:
     def original(self, msg: dict) -> dict:
         """Il messaggio con il contenuto originale, da salvare nel database."""
         return {**msg, "content": self.originals[id(msg)]} if id(msg) in self.originals else msg
+
+    def seq_of(self, msg: dict) -> int | None:
+        return self._seq.get(id(msg))
+
+    def set_files_until(self, seq: int):
+        """Nuovo limite delle sostituzioni dei file (deciso durante la compattazione), salvato nel database."""
+        if seq <= self.files_until:
+            return
+        self.files_until = seq
+        row = self.next_seq
+        self.next_seq += 1
+        self.pending.append({"seq": row, "file_refs": True, "covers_until": seq})
 
     def apply_compaction(self, info: dict | None, working: list[dict]):
         """Dopo compactor.prepare: se c'è un nuovo riassunto, i messaggi che copre escono dalla sessione
@@ -313,6 +330,10 @@ class HistoryDB:
                         self.db.execute("INSERT INTO messages (conversation_id, seq, turn, role, content, covers_until, "
                                         "created_at) VALUES (?, ?, ?, 'summary', ?, ?, ?)",
                                         (s.conv_id, p["seq"], s.turn, p["summary"], p["covers_until"], now))
+                    elif "file_refs" in p:
+                        self.db.execute("INSERT INTO messages (conversation_id, seq, turn, role, covers_until, "
+                                        "created_at) VALUES (?, ?, ?, 'file_refs', ?, ?)",
+                                        (s.conv_id, p["seq"], s.turn, p["covers_until"], now))
                     else:
                         self._insert_message(s.conv_id, p["seq"], s.turn, s.original(p["msg"]), now)
                 self.db.execute("INSERT OR REPLACE INTO turns (conversation_id, turn, visible_hash, created_at, user_chain, "

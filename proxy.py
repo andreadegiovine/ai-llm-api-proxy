@@ -635,11 +635,33 @@ def system_messages(session: Session) -> list[dict]:
     return [{"role": "system", "content": "\n\n".join(x for x in parts if x)}]
 
 
-def detach_files(session: Session, everything: bool = False) -> int:
-    """File aperti dai tool sostituiti dal loro percorso (vedi file_refs): oltre gli ultimi FILE_KEEP_LAST,
-    chiamate ripetute e, con everything=True (compattazione), tutti tranne quelli dell'ultimo giro."""
+def file_args() -> dict[str, list[str]]:
     mcp = state.get("mcp")
-    return file_refs.detach_files(session.conv, mcp.file_args if mcp else {}, session.originals, everything)
+    return mcp.file_args if mcp else {}
+
+
+def apply_file_refs(session: Session) -> int:
+    """A ogni giro: file aperti sostituiti dal percorso fino al limite deciso all'ultima compattazione.
+    Il limite non cambia tra una compattazione e l'altra, quindi il prompt resta lo stesso (cache)."""
+    if session.files_until <= 0:
+        return 0
+    limit = next((i for i, m in enumerate(session.conv)
+                  if (s := session.seq_of(m)) is not None and s >= session.files_until), len(session.conv))
+    return file_refs.detach_before(session.conv, file_args(), session.originals, limit)
+
+
+def compact_files(session: Session) -> int:
+    """Primo passo della compattazione: file aperti sostituiti dal percorso (tranne gli ultimi FILE_KEEP_LAST
+    e quelli dell'ultimo giro); il nuovo limite viene salvato. Restituisce quanti file ha sostituito."""
+    boundary = file_refs.compaction_boundary(session.conv, file_args())
+    if boundary is None:
+        return 0
+    seq = session.seq_of(session.conv[boundary]) if boundary < len(session.conv) else session.next_seq
+    session.set_files_until(seq)
+    n = file_refs.detach_before(session.conv, file_args(), session.originals, boundary)
+    if n:
+        log.info("compattazione: %d file aperti sostituiti dal loro percorso", n)
+    return n
 
 
 async def prepare_round(body: dict, session: Session) -> dict | None:
@@ -647,13 +669,13 @@ async def prepare_round(body: dict, session: Session) -> dict | None:
     sessione, eventuale nota temporanea. Compatta se il contesto si avvicina al massimo."""
     compactor: Compactor = state["compactor"]
     info = None
-    detach_files(session)
+    apply_file_refs(session)
     if AUTO_COMPACT:
         working, info = await compactor.prepare(
             system_messages(session) + session.conv, body.get("tools"), model=body.get("model"),
             reserve=body.get("max_tokens") or body.get("max_completion_tokens"),
             summary=session.summary, use_cache=session.db is None and session.summary is None,
-            shrink=lambda: detach_files(session, everything=True))
+            shrink=lambda: compact_files(session))
         session.apply_compaction(info, working)
     else:
         working = compactor.build(system_messages(session), session.summary, session.conv)
@@ -662,9 +684,21 @@ async def prepare_round(body: dict, session: Session) -> dict | None:
 
 
 def compact_notice(info) -> str | None:
+    """Avviso della compattazione automatica (TOOL_ANNOUNCEMENTS), se c'è stata."""
     if info and info.get("compacted"):
         return f"Memoria compattata ({info['before']} → {info['after']} token su {info['n_ctx']})"
+    if info and info.get("files_detached"):
+        return f"Memoria alleggerita ({info['before']} → {info['after']} token su {info['n_ctx']})"
     return None
+
+
+def compact_box(info) -> str | None:
+    """Compattazione automatica come box di un tool (CHAT_MARKDOWN), con l'esito: come gli altri tool."""
+    if not (CHAT_MARKDOWN and info and (info.get("compacted") or info.get("files_detached") or info.get("error"))):
+        return None
+    call = {"id": f"compact_{uuid.uuid4().hex[:12]}",
+            "function": {"name": compact_tool.TOOL_NAME, "arguments": json.dumps({"automatica": True})}}
+    return tool_box(call, Compactor.describe(info))
 
 
 class ToolRun:
@@ -727,7 +761,7 @@ async def execute_server_tools(body: dict, session: Session, assistant_msg: dict
             working, info = await compactor.prepare(
                 system_messages(session) + session.conv, body.get("tools"), model=model, force=True,
                 focus=args.get("focus"), summary=session.summary, use_cache=False,
-                shrink=lambda: detach_files(session, everything=True))
+                shrink=lambda: compact_files(session))
             session.apply_compaction(info, working)
             results.append(compactor.describe(info))
         elif name == compact_tool.CONTEXT_TOOL_NAME:
@@ -735,7 +769,8 @@ async def execute_server_tools(body: dict, session: Session, assistant_msg: dict
             openings, _ = file_refs.find_openings(session.conv, state["mcp"].file_args)
             intact = sum(1 for o in openings if id(o.msg) not in session.originals)
             extra = (f"Messaggi nel contesto: {len(session.conv)}. File aperti dai tool ancora interi: {intact} "
-                     f"(restano interi gli ultimi {file_refs.KEEP_LAST}, i precedenti diventano il loro percorso)."
+                     f"(alla prossima compattazione restano interi gli ultimi {file_refs.KEEP_LAST}, i precedenti "
+                     f"diventano il loro percorso)."
                      if file_refs.KEEP_LAST >= 0 else f"Messaggi nel contesto: {len(session.conv)}.")
             results.append(await compactor.context_status(
                 compactor.build(system_messages(session), session.summary, session.conv + [assistant_msg]),
@@ -1157,8 +1192,11 @@ async def chat_once(body, session: Session, client_names, request_id: str = ""):
         if (repeated or MAX_TOOL_ROUNDS > 0 and rnd == MAX_TOOL_ROUNDS - 1) and body.get("tools") and not limit_hit:
             add_status(force_final_round(body, session, repeated))  # ultimo giro: obbliga una risposta testuale
             limit_hit = True
-        if notice := compact_notice(await prepare_round(body, session)):
+        info = await prepare_round(body, session)
+        if notice := compact_notice(info):
             add_status(notice)
+        if box := compact_box(info):
+            segments.append(box)
         log_exchange("llama_request", request_id, body)
         r = await state["http"].post("/v1/chat/completions", json=body)
         try:
@@ -1171,6 +1209,8 @@ async def chat_once(body, session: Session, client_names, request_id: str = ""):
             return Response(r.content, r.status_code, media_type=r.headers.get("content-type"))
         data = r.json()
         stats.see(data)
+        state["compactor"].calibrate(body["messages"], body.get("tools"), body.get("model"),
+                                     (data.get("usage") or {}).get("prompt_tokens") or 0)
         msg = data["choices"][0]["message"]
         thought = msg.pop("reasoning_content", None) or msg.pop("reasoning", None) or ""
         if body.get("tool_choice") == "none":  # giro senza tool: eventuali chiamate vengono ignorate
@@ -1378,9 +1418,13 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
         if notice := compact_notice(prep.result()):
             if note := status_chunk(notice):
                 yield note
-
+        if box := compact_box(prep.result()):
+            yield chunk({"content": ("\n\n" if need_sep else "") + box + "\n\n"})
+            need_sep = False
+            progress_timer.visible()
         text_parts: list[str] = []
         thought_parts: list[str] = []
+        round_prompt_tokens = 0
         calls: dict[int, dict] = {}
         finish = None
         first_content = True
@@ -1413,6 +1457,8 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
                         yield sse(data) + DONE
                         return
                     stats.see(data)
+                    if (data.get("usage") or {}).get("prompt_tokens"):
+                        round_prompt_tokens = data["usage"]["prompt_tokens"]
                     model = data.get("model") or model
                     # campi extra di llama.cpp (es. prompt_progress); timings aggiornati se presenti
                     extra = {k: v for k, v in data.items() if k not in STANDARD_CHUNK_KEYS}
@@ -1468,6 +1514,7 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
 
         if closing := close_think():
             yield chunk({"content": closing})
+        state["compactor"].calibrate(body["messages"], body.get("tools"), body.get("model"), round_prompt_tokens)
 
         log_exchange("llama_response", request_id, {
             "content": "".join(text_parts), "reasoning_content": "".join(thought_parts),

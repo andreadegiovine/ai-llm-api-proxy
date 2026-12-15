@@ -3,14 +3,16 @@ file_refs.py - contenuti dei file aperti dai tool sostituiti dal loro percorso.
 
 Un tool "apre un file" quando il server MCP lo marca in sola lettura e ha un argomento con il percorso
 (percorso, path, file, sorgente, url...), oppure quando il suo risultato contiene immagini di cui si
-conosce il percorso o risorse con un indirizzo. Il contenuto resta intero per gli ultimi FILE_KEEP_LAST
-file aperti; i precedenti, le copie di una stessa chiamata ripetuta e, durante la compattazione, tutti i
-file aperti diventano il loro percorso: il modello li riapre se gli servono di nuovo.
-I risultati dell'ultimo giro restano sempre interi (il modello non li ha ancora letti).
+conosce il percorso o risorse con un indirizzo. Il modello riapre dal percorso i file che gli servono.
+
+Le sostituzioni avvengono solo durante la compattazione (che rielabora comunque tutto il prompt): restano
+interi gli ultimi FILE_KEEP_LAST file aperti e quelli dell'ultimo giro (il modello non li ha ancora letti),
+i precedenti diventano il loro percorso. Il limite deciso (`boundary`) viene salvato e riapplicato uguale a
+ogni richiesta fino alla compattazione successiva: tra una compattazione e l'altra il prompt non cambia e
+il motore d'inferenza riusa la cache.
 
 Le sostituzioni modificano solo ciò che va al modello: il contenuto originale viene registrato in
-`originals` (id del messaggio -> contenuto) e il database history salva quello. Vengono ricalcolate allo
-stesso modo a ogni richiesta, così il prompt resta stabile tra un turno e l'altro.
+`originals` (id del messaggio -> contenuto) e il database history salva quello.
 """
 
 import json
@@ -133,18 +135,25 @@ def detach(o: Opening, originals: dict) -> bool:
     return changed
 
 
-def detach_files(conv: list[dict], file_tools: dict[str, list[str]], originals: dict,
-                 everything: bool = False, keep_last: int = KEEP_LAST) -> int:
-    """Applica le regole a `conv` (modificando i messaggi). everything=True: tutti i file aperti tranne
-    quelli dell'ultimo giro (compattazione). Restituisce il numero di file sostituiti."""
+def compaction_boundary(conv: list[dict], file_tools: dict[str, list[str]],
+                        keep_last: int = KEEP_LAST) -> int | None:
+    """Durante la compattazione: indice in `conv` prima del quale i file aperti vanno sostituiti (tutti tranne
+    gli ultimi keep_last e quelli dell'ultimo giro). None se non c'è nulla da sostituire."""
     if keep_last < 0:
-        return 0
+        return None
     openings, last_round = find_openings(conv, file_tools)
-    latest = {o.key: o for o in openings}
-    distinct = [o for o in openings if latest[o.key] is o]
-    victims = [o for o in openings if latest[o.key] is not o]  # stessa chiamata ripetuta: vale l'ultima
-    victims += distinct if everything else distinct[:max(len(distinct) - keep_last, 0)]
-    n = sum(detach(o, originals) for o in victims if o.round != last_round)
-    if n:
-        log.info("%d file aperti sostituiti dal loro percorso%s", n, " (compattazione)" if everything else "")
-    return n
+    victims = [o for o in openings[:max(len(openings) - keep_last, 0)] if o.round != last_round]
+    if not victims:
+        return None
+    position = {id(m): i for i, m in enumerate(conv)}
+    return position[id(victims[-1].msg)] + 1
+
+
+def detach_before(conv: list[dict], file_tools: dict[str, list[str]], originals: dict, limit: int) -> int:
+    """Sostituisce i file aperti nei messaggi di `conv` con indice < limit (con le loro immagini).
+    Restituisce il numero di file sostituiti ora (quelli già sostituiti non contano)."""
+    if limit <= 0:
+        return 0
+    position = {id(m): i for i, m in enumerate(conv)}
+    openings, _ = find_openings(conv, file_tools)
+    return sum(detach(o, originals) for o in openings if position[id(o.msg)] < limit)

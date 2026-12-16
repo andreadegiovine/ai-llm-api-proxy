@@ -102,6 +102,7 @@ class Session:
         self.user_keys = user_keys or []  # messaggi dell'utente fino a questo turno compreso
         self.summary: str | None = None
         self.files_until = 0  # file aperti nei messaggi con seq < files_until: sostituiti dal percorso
+        self.reload_tokens: int | None = None  # dopo una compattazione: token che il motore deve rileggere
         self.conv: list[dict] = []
         self.transient: list[dict] = []  # messaggi solo per il prossimo giro, mai salvati
         self.pending: list[dict] = []

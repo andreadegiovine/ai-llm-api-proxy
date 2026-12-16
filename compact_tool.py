@@ -12,6 +12,7 @@ compact_tool.py - compattazione della memoria per il proxy llama.cpp.
   cronologia a ogni turno: senza cache il riassunto verrebbe ricalcolato ogni volta.
 """
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -39,7 +40,7 @@ N_CTX_TTL = int(os.getenv("N_CTX_TTL", "60"))                    # secondi di ca
 CACHE_SIZE = int(os.getenv("COMPACT_CACHE_SIZE", "256"))
 
 TOOL_NAME = "compact_memory"
-TOOL_TITLE = "Compattazione della memoria"  # mostrato in chat: 'Uso "Compattazione della memoria"...'
+TOOL_TITLE = "Compattazione della chat"  # nome mostrato in chat (box del tool)
 
 TOOL_SCHEMA = {
     "type": "function",
@@ -303,7 +304,7 @@ class Compactor:
         return out
 
     async def prepare(self, messages, tools=None, model=None, reserve=None, force=False, focus=None,
-                      summary=None, use_cache=True, shrink=None):
+                      summary=None, use_cache=True, shrink=None, on_start=None):
         """
         Ritorna (messages, info).
         1) applica il riassunto: quello passato in `summary` (es. letto dal database history),
@@ -339,13 +340,16 @@ class Compactor:
         if not force and before <= limit:
             return working, info
 
+        if on_start:  # la compattazione inizia (es. per annunciarla al client)
+            with contextlib.suppress(Exception):
+                on_start()
         if shrink and (detached := shrink()):
             working = self._build(head, summary, conv[k:])
             hashes = _prefix_hashes(conv)
             info["after"] = after = await self.count_tokens(working, tools, model)
             info["files_detached"] = detached
             if not force and after <= limit:
-                log.info("compattazione: file aperti sostituiti dal loro percorso, %d -> %d token (n_ctx %d)",
+                log.info("compattazione: risultati dei tool alleggeriti, %d -> %d token (n_ctx %d) senza riassunto",
                          before, after, n_ctx)
                 return working, info
 
@@ -396,16 +400,17 @@ class Compactor:
     @staticmethod
     def describe(info: dict) -> str:
         files = info.get("files_detached") or 0
-        files_text = f"file aperti dai tool sostituiti dal loro percorso: {files}" if files else ""
+        files_text = (f"risultati dei tool alleggeriti (file sostituiti dal percorso, risultati grandi accorciati): "
+                      f"{files}") if files else ""
         if info.get("error"):
             return f"Compattazione non riuscita: {info['error']}" + (f" ({files_text})." if files else "")
         if not info.get("compacted"):
             if files:
-                return (f"Memoria alleggerita ({files_text}): contesto da {info['before']} a {info['after']} "
+                return (f"Chat alleggerita ({files_text}): contesto da {info['before']} a {info['after']} "
                         f"token su {info['n_ctx']}.")
             return (f"Nessuna compattazione necessaria o possibile: contesto attuale {info['before']} "
                     f"token su {info['n_ctx']}.")
-        return (f"Memoria compattata (messaggi riassunti: {info['summarized']}"
+        return (f"Chat compattata (messaggi riassunti: {info['summarized']}"
                 + (f"; {files_text}" if files else "")
                 + f"): contesto da {info['before']} a {info['after']} token su {info['n_ctx']}. "
                   "Il riassunto è nel messaggio di sistema.")

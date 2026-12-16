@@ -482,7 +482,7 @@ DONE = "data: [DONE]\n\n"
 
 def is_status_line(line: str, phrases: set[str]) -> bool:
     line = line.strip()
-    if line in phrases:  # annuncio di un tool (frasi generate o generiche)
+    if line in phrases or line in (COMPACT_START, COMPACT_RELOAD, COMPACT_LOADED):  # annunci (tool, compattazione)
         return True
     if any(line in group for group in state.get("progress_phrases", {}).values()):  # frase di attesa
         return True
@@ -640,33 +640,36 @@ def file_args() -> dict[str, list[str]]:
     return mcp.file_args if mcp else {}
 
 
-def apply_file_refs(session: Session) -> int:
-    """A ogni giro: file aperti sostituiti dal percorso fino al limite deciso all'ultima compattazione.
-    Il limite non cambia tra una compattazione e l'altra, quindi il prompt resta lo stesso (cache)."""
+def apply_file_refs(session: Session):
+    """A ogni giro: alleggerimenti (file sostituiti dal percorso, risultati grandi accorciati) fino al limite
+    deciso all'ultima compattazione. Il limite non cambia tra una compattazione e l'altra, quindi il prompt
+    resta lo stesso e il motore riusa la cache."""
     if session.files_until <= 0:
-        return 0
+        return
     limit = next((i for i, m in enumerate(session.conv)
                   if (s := session.seq_of(m)) is not None and s >= session.files_until), len(session.conv))
-    return file_refs.detach_before(session.conv, file_args(), session.originals, limit)
+    file_refs.lighten_before(session.conv, file_args(), session.originals, limit)
 
 
 def compact_files(session: Session) -> int:
-    """Primo passo della compattazione: file aperti sostituiti dal percorso (tranne gli ultimi FILE_KEEP_LAST
-    e quelli dell'ultimo giro); il nuovo limite viene salvato. Restituisce quanti file ha sostituito."""
-    boundary = file_refs.compaction_boundary(session.conv, file_args())
+    """Primo passo della compattazione, nei giri precedenti all'ultimo: file aperti sostituiti dal percorso
+    (tranne gli ultimi FILE_KEEP_LAST) e risultati grandi dei tool accorciati; il nuovo limite viene salvato.
+    Restituisce quanti risultati ha alleggerito."""
+    boundary = file_refs.compaction_boundary(session.conv)
     if boundary is None:
         return 0
-    seq = session.seq_of(session.conv[boundary]) if boundary < len(session.conv) else session.next_seq
-    session.set_files_until(seq)
-    n = file_refs.detach_before(session.conv, file_args(), session.originals, boundary)
-    if n:
-        log.info("compattazione: %d file aperti sostituiti dal loro percorso", n)
-    return n
+    session.set_files_until(session.seq_of(session.conv[boundary]))
+    files, shortened = file_refs.lighten_before(session.conv, file_args(), session.originals, boundary)
+    if files or shortened:
+        log.info("compattazione: %d file aperti sostituiti dal percorso, %d risultati dei tool accorciati",
+                 files, shortened)
+    return files + shortened
 
 
-async def prepare_round(body: dict, session: Session) -> dict | None:
+async def prepare_round(body: dict, session: Session, on_compact=None) -> dict | None:
     """Messaggi per il prossimo giro: system prompt (con l'eventuale riassunto in coda), messaggi della
-    sessione, eventuale nota temporanea. Compatta se il contesto si avvicina al massimo."""
+    sessione, eventuale nota temporanea. Compatta se il contesto si avvicina al massimo (on_compact viene
+    chiamata quando la compattazione inizia)."""
     compactor: Compactor = state["compactor"]
     info = None
     apply_file_refs(session)
@@ -675,30 +678,58 @@ async def prepare_round(body: dict, session: Session) -> dict | None:
             system_messages(session) + session.conv, body.get("tools"), model=body.get("model"),
             reserve=body.get("max_tokens") or body.get("max_completion_tokens"),
             summary=session.summary, use_cache=session.db is None and session.summary is None,
-            shrink=lambda: compact_files(session))
+            shrink=lambda: compact_files(session), on_start=on_compact)
         session.apply_compaction(info, working)
+        note_reload(session, info)
     else:
         working = compactor.build(system_messages(session), session.summary, session.conv)
     body["messages"] = working + session.transient
     return info
 
 
-def compact_notice(info) -> str | None:
-    """Avviso della compattazione automatica (TOOL_ANNOUNCEMENTS), se c'è stata."""
-    if info and info.get("compacted"):
-        return f"Memoria compattata ({info['before']} → {info['after']} token su {info['n_ctx']})"
-    if info and info.get("files_detached"):
-        return f"Memoria alleggerita ({info['before']} → {info['after']} token su {info['n_ctx']})"
-    return None
+COMPACT_START = "Compatto la chat..."
+COMPACT_RELOAD = "Ricarico la chat compattata..."
+COMPACT_LOADED = "Chat compattata caricata..."
+RELOAD_START_TOOL_NAME = "compact_reload_start"
+RELOAD_START_TOOL_TITLE = "Inizio il caricamento della chat compattata"
+RELOAD_TOOL_NAME = "compact_reload"
+RELOAD_TOOL_TITLE = "Chat compattata caricata"
+
+
+def compaction_changed(info) -> bool:
+    return bool(info and (info.get("compacted") or info.get("files_detached")))
+
+
+def note_reload(session: Session, info):
+    """Dopo una compattazione che ha cambiato il prompt il motore lo rilegge: lo si segnala al client."""
+    if compaction_changed(info):
+        session.reload_tokens = info.get("after") or 0
 
 
 def compact_box(info) -> str | None:
     """Compattazione automatica come box di un tool (CHAT_MARKDOWN), con l'esito: come gli altri tool."""
-    if not (CHAT_MARKDOWN and info and (info.get("compacted") or info.get("files_detached") or info.get("error"))):
+    if not (CHAT_MARKDOWN and info and (compaction_changed(info) or info.get("error"))):
         return None
     call = {"id": f"compact_{uuid.uuid4().hex[:12]}",
             "function": {"name": compact_tool.TOOL_NAME, "arguments": json.dumps({"automatica": True})}}
     return tool_box(call, Compactor.describe(info))
+
+
+def reload_start_box(tokens: int) -> str:
+    """Finto tool «Inizio il caricamento della chat compattata» (CHAT_MARKDOWN): il motore inizia a rileggere."""
+    call = {"id": f"reload_start_{uuid.uuid4().hex[:12]}",
+            "function": {"name": RELOAD_START_TOOL_NAME, "arguments": "{}"}}
+    what = f"circa {tokens} token" if tokens else "tutto il prompt"
+    return tool_box(call, f"Il motore d'inferenza rilegge la chat compattata: {what}.")
+
+
+def reload_box(tokens: int, seconds: float) -> str:
+    """Finto tool «Chat compattata caricata» (CHAT_MARKDOWN): il motore ha finito di rileggere il prompt."""
+    call = {"id": f"reload_{uuid.uuid4().hex[:12]}", "function": {"name": RELOAD_TOOL_NAME, "arguments": "{}"}}
+    if tokens:
+        speed = f" ({tokens / seconds:.0f} token/s)" if seconds > 0.5 else ""
+        return tool_box(call, f"Chat compattata caricata: circa {tokens} token riletti in {seconds:.0f} s{speed}.")
+    return tool_box(call, f"Chat compattata caricata in {seconds:.0f} s.")
 
 
 class ToolRun:
@@ -763,6 +794,7 @@ async def execute_server_tools(body: dict, session: Session, assistant_msg: dict
                 focus=args.get("focus"), summary=session.summary, use_cache=False,
                 shrink=lambda: compact_files(session))
             session.apply_compaction(info, working)
+            note_reload(session, info)
             results.append(compactor.describe(info))
         elif name == compact_tool.CONTEXT_TOOL_NAME:
             log.info("tool %s", name)
@@ -965,6 +997,10 @@ def log_response_end(rounds: int, tools_done: int, finish: str | None, content: 
 def tool_display_name(name: str) -> str:
     if name == compact_tool.TOOL_NAME:
         return compact_tool.TOOL_TITLE
+    if name == RELOAD_TOOL_NAME:
+        return RELOAD_TOOL_TITLE
+    if name == RELOAD_START_TOOL_NAME:
+        return RELOAD_START_TOOL_TITLE
     if name == compact_tool.CONTEXT_TOOL_NAME:
         return compact_tool.CONTEXT_TOOL_TITLE
     return state["mcp"].titles.get(name) or name
@@ -1193,12 +1229,24 @@ async def chat_once(body, session: Session, client_names, request_id: str = ""):
             add_status(force_final_round(body, session, repeated))  # ultimo giro: obbliga una risposta testuale
             limit_hit = True
         info = await prepare_round(body, session)
-        if notice := compact_notice(info):
-            add_status(notice)
+        if compaction_changed(info) and not CHAT_MARKDOWN:
+            add_status(COMPACT_START)
         if box := compact_box(info):
             segments.append(box)
+        reload, session.reload_tokens = session.reload_tokens, None
+        if reload is not None:
+            if CHAT_MARKDOWN:
+                segments.append(reload_start_box(reload))
+            else:
+                add_status(COMPACT_RELOAD)
         log_exchange("llama_request", request_id, body)
+        t_request = time.monotonic()
         r = await state["http"].post("/v1/chat/completions", json=body)
+        if reload is not None and r.status_code == 200:
+            if CHAT_MARKDOWN:
+                segments.append(reload_box(reload, time.monotonic() - t_request))
+            else:
+                add_status(COMPACT_LOADED)
         try:
             log_exchange("llama_response", request_id, {"status": r.status_code, "risposta": r.json()})
         except ValueError:
@@ -1380,12 +1428,26 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
     def tick_timeout() -> float:
         return max(min(progress_timer.wait(), ping - (time.monotonic() - last_out)), 0.05)
 
-    async def waiting(task, phase):
-        """Mentre `task` lavora: frasi di attesa e keepalive SSE (evita timeout lato client/reverse proxy)."""
+    async def waiting(task, phase, wake: asyncio.Event | None = None):
+        """Mentre `task` lavora: frasi di attesa e keepalive SSE (evita timeout lato client/reverse proxy).
+        `wake`: evento della compattazione che inizia, annunciata subito («Compatto la chat...»)."""
+        announced = False
         while True:
-            done, _ = await asyncio.wait({task}, timeout=tick_timeout())
-            if done:
+            waiters, wake_wait = {task}, None
+            if wake is not None and not announced:
+                wake_wait = asyncio.ensure_future(wake.wait())
+                waiters.add(wake_wait)
+            done, _ = await asyncio.wait(waiters, timeout=tick_timeout(), return_when=asyncio.FIRST_COMPLETED)
+            if wake_wait is not None and not wake_wait.done():
+                wake_wait.cancel()
+            if wake is not None and not announced and wake.is_set():
+                announced = True
+                if not CHAT_MARKDOWN and (note := status_chunk(COMPACT_START)):
+                    yield note
+            if task in done:
                 return
+            if wake_wait is not None and wake_wait in done:
+                continue
             if phrase := progress_timer.due(phase):
                 yield progress_chunk(phrase)
             elif ka := keepalive():
@@ -1408,20 +1470,27 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
             limit_hit = True
 
         phase = "risultati" if rnd else "attesa"  # fase per le frasi di attesa
-        prep = asyncio.create_task(prepare_round(body, session))  # può includere una compattazione
+        compact_started = asyncio.Event()
+        prep = asyncio.create_task(prepare_round(body, session, on_compact=compact_started.set))  # compattazione?
         try:
-            async for out in waiting(prep, phase):
+            async for out in waiting(prep, phase, compact_started):
                 yield out
         except (GeneratorExit, asyncio.CancelledError):  # Stop: anche la compattazione si ferma
             prep.cancel()
             raise
-        if notice := compact_notice(prep.result()):
-            if note := status_chunk(notice):
-                yield note
         if box := compact_box(prep.result()):
             yield chunk({"content": ("\n\n" if need_sep else "") + box + "\n\n"})
             need_sep = False
             progress_timer.visible()
+        # dopo una compattazione il motore rilegge il prompt: annuncio subito, box quando ha finito
+        reload, session.reload_tokens = session.reload_tokens, None
+        if reload is not None:
+            if CHAT_MARKDOWN:
+                yield chunk({"content": ("\n\n" if need_sep else "") + reload_start_box(reload) + "\n\n"})
+                need_sep = False
+                progress_timer.visible()
+            elif note := status_chunk(COMPACT_RELOAD):
+                yield note
         text_parts: list[str] = []
         thought_parts: list[str] = []
         round_prompt_tokens = 0
@@ -1431,6 +1500,7 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
         first_thought = True
         try:
             log_exchange("llama_request", request_id, body)
+            t_request = time.monotonic()
             async with state["http"].stream("POST", "/v1/chat/completions", json=body) as r:
                 if r.status_code != 200:
                     failure = (await r.aread()).decode(errors="replace")
@@ -1466,6 +1536,16 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
                         extra["timings"] = stats.timings()
                     if "prompt_progress" in data and not data.get("choices"):
                         yield chunk({}, extra=extra)
+                    if reload is not None and any(  # primo token: il motore ha finito di rileggere il prompt
+                            (c.get("delta") or {}).get(k) for c in data.get("choices") or []
+                            for k in ("content", "reasoning_content", "reasoning", "tool_calls")):
+                        if CHAT_MARKDOWN:
+                            yield chunk({"content": close_think() + ("\n\n" if need_sep else "")
+                                         + reload_box(reload, time.monotonic() - t_request) + "\n\n"})
+                            need_sep = False
+                        elif note := status_chunk(COMPACT_LOADED):
+                            yield note
+                        reload = None
                     for ch in data.get("choices") or []:
                         delta = ch.get("delta") or {}
                         finish = ch.get("finish_reason") or finish

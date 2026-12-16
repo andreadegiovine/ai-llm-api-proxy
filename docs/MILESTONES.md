@@ -385,6 +385,16 @@ _2026-12-15_
 - [x] Compattazione automatica visibile in chat: con `CHAT_MARKDOWN=true` box «Compattazione della memoria» con l'esito, come gli altri tool; con `TOOL_ANNOUNCEMENTS=true` anche l'avviso (pure quando bastano le sostituzioni dei file)
 - [x] Motori senza gli endpoint di llama.cpp (es. strata): avviso nel log se il contesto non è comunicato (`DEFAULT_N_CTX`), stima dei token corretta con `usage.prompt_tokens` delle risposte, niente più tentativi ripetuti su `/apply-template`
 
+### M41 · Compattazione efficace con risultati di tool grandi, caricamento della chat compattata
+_2026-12-16_
+
+- [x] Dal log di strata: compattazione a 81k token su 100k con 1 solo messaggio riassunto e contesto cresciuto (81121 → 81325), seguita dalla rilettura completa del prompt. Il grosso dei token era nei risultati recenti dei tool (navigazione), che restano interi, e non c'era quasi nulla da riassumere
+- [x] Primo passo della compattazione, nei giri precedenti all'ultimo: oltre ai file aperti (tranne gli ultimi `FILE_KEEP_LAST`), i risultati dei tool più grandi di `COMPACT_TOOL_RESULT_TOKENS` (1500) vengono accorciati tenendo inizio e fine; limite salvato e riapplicato uguale a ogni richiesta come per i file
+- [x] Tool di compattazione rinominato «Compattazione della chat»
+- [x] `CHAT_MARKDOWN=true`: dopo il box «Compattazione della chat», i finti tool «Inizio il caricamento della chat compattata» (token da rileggere) e, quando il motore ha finito di rileggere il prompt (primo token), «Chat compattata caricata» (token, tempo, token/s): un box già inviato non si può aggiornare, quindi due box distinti
+- [x] `CHAT_MARKDOWN=false` con `TOOL_ANNOUNCEMENTS=true`: «Compatto la chat...» all'inizio della compattazione, «Ricarico la chat compattata...» alla fine, «Chat compattata caricata...» a rilettura finita
+- [x] Il contesto mostrato da Open WebUI (90000) non dipende dal proxy: `/v1/models` riporta 100000; va controllato nei parametri del modello in Open WebUI
+
 ---
 
 ## Prossimi passi

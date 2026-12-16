@@ -314,15 +314,26 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
   `N_CTX_TTL` secondi: se cambi modello o contesto non serve riavviare il proxy.
 - I token vengono contati con `/v1/chat/completions/input_tokens`; sulle versioni che non
   lo hanno si usa `/apply-template` + `/tokenize`, e in ultima istanza una stima.
-- Primo passo: i file aperti dai tool, tranne gli ultimi `FILE_KEEP_LAST`, diventano il loro percorso
-  (vedi [Risultati dei tool](#risultati-dei-tool)). Se basta a scendere sotto la soglia non serve nessun
-  riassunto.
+- Primo passo, nei giri di tool precedenti all'ultimo (il modello non ha ancora letto i risultati
+  dell'ultimo): i file aperti dai tool, tranne gli ultimi `FILE_KEEP_LAST`, diventano il loro percorso
+  (vedi [Risultati dei tool](#risultati-dei-tool)) e gli altri risultati più grandi di
+  `COMPACT_TOOL_RESULT_TOKENS` (default 1500 token: pagine web, navigazione, terminale...) vengono
+  accorciati tenendo inizio e fine, con la nota «risultato accorciato durante la compattazione… se ti serve
+  intero, ripeti la chiamata». Se basta a scendere sotto la soglia non serve nessun riassunto. Senza questo
+  passo, nelle sessioni con risultati grandi la compattazione libera poco: i risultati recenti restano
+  interi e da riassumere resta quasi nulla.
 - Altrimenti i messaggi recenti restano intatti, quelli vecchi diventano un riassunto aggiunto al system
   prompt. Le conversazioni molto lunghe vengono riassunte a blocchi.
-- **Traccia in chat:** con `CHAT_MARKDOWN=true` la compattazione automatica compare come il box di un tool,
-  «Compattazione della memoria», con l'esito (token prima e dopo, messaggi riassunti, file sostituiti);
-  con `TOOL_ANNOUNCEMENTS=true` anche l'avviso «Memoria compattata (… → … token)». Il tool
-  `compact_memory`, quando lo chiama il modello, ha il suo box come gli altri tool.
+- **Traccia in chat.** Dopo una compattazione il motore d'inferenza rilegge tutto il prompt (il riassunto
+  sta in cima): con contesti grandi può richiedere decine di secondi.
+  - `CHAT_MARKDOWN=true` (Open WebUI), tre box di tool eseguiti: «Compattazione della chat» con l'esito
+    (token prima e dopo, messaggi riassunti, risultati alleggeriti); «Inizio il caricamento della chat
+    compattata» con i token che il motore deve rileggere; quando il motore ha finito (al primo token della
+    risposta) «Chat compattata caricata» con token riletti, tempo e velocità (token/s).
+  - `CHAT_MARKDOWN=false` con `TOOL_ANNOUNCEMENTS=true`: «Compatto la chat...» quando la compattazione
+    inizia, «Ricarico la chat compattata...» quando finisce e «Chat compattata caricata...» quando il motore
+    ha finito di rileggere.
+  - Valgono anche quando è il modello a chiamare il tool `compact_memory` («Compattazione della chat»).
 - Il prompt cambia solo durante la compattazione: tra una compattazione e l'altra ogni richiesta estende la
   precedente senza modificarla, e il motore d'inferenza rielabora solo i token nuovi.
 - I ragionamenti non entrano nei riassunti: si riassumono solo il testo dei messaggi e le chiamate
@@ -357,7 +368,7 @@ attiva **singolarmente**, con variabili indipendenti:
 | `THINKING` | `true` | il ragionamento del modello arriva al client nel campo standard `reasoning_content`. Con `false` il client non lo riceve, ma il modello ragiona comunque: per disattivare il ragionamento del modello c'è `ENABLE_THINKING` |
 | `SPLIT_THINKING` | `false` | con `THINKING=true`, ogni ragionamento arriva come blocco `<think>...</think>` separato nel testo, nel punto in cui avviene (prima e dopo ogni tool), invece che in `reasoning_content` |
 | `CHAT_MARKDOWN` | `false` | dopo ogni tool il box `<details type="tool_calls">` con argomenti, risultato e immagini restituite: il markdown che sostituisce quello nativo di Open WebUI per le risposte dei tool |
-| `TOOL_ANNOUNCEMENTS` | `false` | prima di usare un tool una frase di inizio uso («Cerco tra i contatti...», vedi [Annunci dei tool](#annunci-dei-tool)), più gli avvisi del proxy («Memoria compattata...», ultimo giro senza tool) |
+| `TOOL_ANNOUNCEMENTS` | `false` | prima di usare un tool una frase di inizio uso («Cerco tra i contatti...», vedi [Annunci dei tool](#annunci-dei-tool)), più gli avvisi del proxy («Compatto la chat...», «Ricarico la chat compattata...», «Chat compattata caricata...», ultimo giro senza tool) |
 | `PROGRESS_PHRASES` | `false` | le [frasi di attesa](#frasi-di-attesa) durante ragionamenti e tool lunghi |
 
 `<think>` e `<details …>` sono convenzioni di Open WebUI: gli altri client li mostrerebbero grezzi.

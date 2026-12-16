@@ -5,11 +5,13 @@ Un tool "apre un file" quando il server MCP lo marca in sola lettura e ha un arg
 (percorso, path, file, sorgente, url...), oppure quando il suo risultato contiene immagini di cui si
 conosce il percorso o risorse con un indirizzo. Il modello riapre dal percorso i file che gli servono.
 
-Le sostituzioni avvengono solo durante la compattazione (che rielabora comunque tutto il prompt): restano
-interi gli ultimi FILE_KEEP_LAST file aperti e quelli dell'ultimo giro (il modello non li ha ancora letti),
-i precedenti diventano il loro percorso. Il limite deciso (`boundary`) viene salvato e riapplicato uguale a
-ogni richiesta fino alla compattazione successiva: tra una compattazione e l'altra il prompt non cambia e
-il motore d'inferenza riusa la cache.
+Le sostituzioni avvengono solo durante la compattazione (che rielabora comunque tutto il prompt), nei
+giri precedenti all'ultimo (il modello non ha ancora letto i risultati dell'ultimo giro):
+- i file aperti diventano il loro percorso, tranne gli ultimi FILE_KEEP_LAST;
+- gli altri risultati dei tool più grandi di COMPACT_TOOL_RESULT_TOKENS (pagine web, terminale...) vengono
+  accorciati, tenendo inizio e fine.
+Il limite deciso (`boundary`) viene salvato e riapplicato uguale a ogni richiesta fino alla compattazione
+successiva: tra una compattazione e l'altra il prompt non cambia e il motore d'inferenza riusa la cache.
 
 Le sostituzioni modificano solo ciò che va al modello: il contenuto originale viene registrato in
 `originals` (id del messaggio -> contenuto) e il database history salva quello.
@@ -24,6 +26,8 @@ from dataclasses import dataclass, field
 log = logging.getLogger("file_refs")
 
 KEEP_LAST = int(os.getenv("FILE_KEEP_LAST", "3"))  # -1 = funzione disattivata
+# Risultati dei tool più grandi di così (token, stimati a 3 caratteri) accorciati durante la compattazione
+RESULT_MAX_CHARS = max(int(os.getenv("COMPACT_TOOL_RESULT_TOKENS", "1500")), 0) * 3
 MIN_CHARS = 900  # circa 300 token: i risultati più brevi restano interi
 MEDIA_MESSAGE_PREFIX = "[Messaggio automatico del proxy]"
 
@@ -135,25 +139,42 @@ def detach(o: Opening, originals: dict) -> bool:
     return changed
 
 
-def compaction_boundary(conv: list[dict], file_tools: dict[str, list[str]],
-                        keep_last: int = KEEP_LAST) -> int | None:
-    """Durante la compattazione: indice in `conv` prima del quale i file aperti vanno sostituiti (tutti tranne
-    gli ultimi keep_last e quelli dell'ultimo giro). None se non c'è nulla da sostituire."""
-    if keep_last < 0:
+def compaction_boundary(conv: list[dict]) -> int | None:
+    """Durante la compattazione: indice in `conv` dell'ultimo giro di tool (messaggio dell'assistente con le
+    chiamate). Prima di questo indice file e risultati grandi vengono alleggeriti. None se non c'è nulla."""
+    last = next((i for i in range(len(conv) - 1, -1, -1)
+                 if conv[i].get("role") == "assistant" and conv[i].get("tool_calls")), None)
+    if last is None or not any(m.get("role") == "tool" for m in conv[:last]):
         return None
-    openings, last_round = find_openings(conv, file_tools)
-    victims = [o for o in openings[:max(len(openings) - keep_last, 0)] if o.round != last_round]
-    if not victims:
-        return None
-    position = {id(m): i for i, m in enumerate(conv)}
-    return position[id(victims[-1].msg)] + 1
+    return last
 
 
-def detach_before(conv: list[dict], file_tools: dict[str, list[str]], originals: dict, limit: int) -> int:
-    """Sostituisce i file aperti nei messaggi di `conv` con indice < limit (con le loro immagini).
-    Restituisce il numero di file sostituiti ora (quelli già sostituiti non contano)."""
+def shorten(msg: dict, originals: dict, max_chars: int) -> bool:
+    """Accorcia il risultato di un tool tenendo inizio e fine. True se è cambiato."""
+    text = msg.get("content")
+    if not isinstance(text, str) or len(text) <= max_chars or id(msg) in originals or text.startswith("ERRORE"):
+        return False
+    head, tail = text[:max_chars * 2 // 3], text[len(text) - max_chars // 3:]
+    _set(msg, f"{head}\n[... risultato accorciato durante la compattazione: {len(text) - len(head) - len(tail)} "
+              "caratteri omessi. Se ti serve intero, ripeti la chiamata ...]\n" + tail, originals)
+    return True
+
+
+def lighten_before(conv: list[dict], file_tools: dict[str, list[str]], originals: dict, limit: int,
+                   keep_last: int = KEEP_LAST) -> tuple[int, int]:
+    """Alleggerisce i messaggi di `conv` con indice < limit: file aperti sostituiti dal percorso (tranne gli
+    ultimi keep_last) e risultati grandi accorciati. Restituisce (file sostituiti, risultati accorciati) ora."""
     if limit <= 0:
-        return 0
+        return 0, 0
     position = {id(m): i for i, m in enumerate(conv)}
     openings, _ = find_openings(conv, file_tools)
-    return sum(detach(o, originals) for o in openings if position[id(o.msg)] < limit)
+    before = [o for o in openings if position[id(o.msg)] < limit]
+    files = 0
+    if keep_last >= 0:
+        files = sum(detach(o, originals) for o in before[:max(len(before) - keep_last, 0)])
+    opened = {id(o.msg) for o in openings}
+    shortened = 0
+    if RESULT_MAX_CHARS:
+        shortened = sum(shorten(m, originals, RESULT_MAX_CHARS) for m in conv[:limit]
+                        if m.get("role") == "tool" and id(m) not in opened)
+    return files, shortened

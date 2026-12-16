@@ -36,8 +36,7 @@ MAX_TOKENS = 8192  # spazio per l'eventuale ragionamento e per la risposta
 THINKING = os.getenv("ANNOUNCEMENTS_THINKING", "false").strip().lower() in ("1", "true", "yes", "on")
 
 GENERIC_PHRASES = ["Un attimo...", "Ci lavoro...", "Verifico subito...", "Controllo...", "Un momento..."]
-COMPACT_PHRASES = ["Riordino la memoria della conversazione...", "Faccio un po' di spazio in memoria...",
-                   "Riassumo quello che ci siamo detti..."]
+COMPACT_PHRASES = ["Compatto la chat..."]
 
 # Versione del prompt: le voci generate con una versione precedente vengono rigenerate
 # (tranne quelle con "manuale": true, corrette a mano).

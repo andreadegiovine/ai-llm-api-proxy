@@ -19,3 +19,6 @@ tool_announcements.tmp
 
 # log degli scambi (diagnostica)
 exchanges*.jsonl
+
+# test
+.pytest_cache/

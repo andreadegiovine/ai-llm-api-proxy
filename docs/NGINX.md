@@ -108,6 +108,24 @@ Se scrivi una configurazione tua, queste sono indispensabili:
 | `client_max_body_size 50m` | il default di 1 MB blocca conversazioni lunghe e immagini |
 | `X-Forwarded-For` | permette al proxy di loggare l'IP reale (insieme a `FORWARDED_ALLOW_IPS`) |
 
+### Pubblicare anche l'interfaccia web di llama.cpp
+
+La configurazione della repo pubblica solo `/v1/` (l'API usata dai client come Open WebUI). L'interfaccia
+web di llama.cpp, che il proxy eroga su `/`, usa anche altri percorsi (la pagina, `/props`, `/slots`...).
+Per pubblicarla, in `/etc/nginx/sites-available/llm-proxy` sostituisci il blocco finale
+
+```nginx
+location / {
+    return 404;
+}
+```
+
+con il blocco commentato che lo segue nel file della repo (stesse impostazioni di `/v1/`: streaming,
+timeout lunghi), poi `nginx -t && systemctl reload nginx`. Il proxy chiede la API key per tutto tranne le
+pagine dell'interfaccia: la chiave va inserita nelle impostazioni dell'interfaccia (API Key). Così però
+sono raggiungibili, con la chiave, anche gli endpoint interni di llama.cpp inoltrati dal proxy (`/slots`,
+`/metrics`...): pubblicali solo se le chiavi sono date a persone fidate.
+
 ## 3B. In alternativa: Nginx Proxy Manager
 
 Se preferisci un'interfaccia web, esiste il community script **Nginx Proxy Manager**. Dalla shell del nodo Proxmox:

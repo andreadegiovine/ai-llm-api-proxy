@@ -1,14 +1,16 @@
 """
-proxy.py - proxy OpenAI-compatibile davanti a llama.cpp.
+proxy.py - proxy OpenAI-compatibile davanti a llama.cpp (o a un altro motore d'inferenza compatibile).
 
 - sostituisce i system prompt del client con il proprio;
-- aggiunge i tool del server MCP (e compact_memory) ed esegue le chiamate lato proxy;
-- streaming reale token per token, anche tra un giro di tool e l'altro;
-- prima di eseguire un tool scrive in chat 'Uso "<titolo del tool>"...';
-- compatta la memoria quando il prompt si avvicina al contesto massimo (vedi compact_tool.py);
+- espone i tool del server MCP (più compact_memory e context_status) e li esegue lato proxy, ripetendo i
+  giri di tool finché il modello dà la risposta finale;
+- streaming reale token per token, anche tra un giro di tool e l'altro (le risposte non in streaming
+  usano lo stesso ciclo e vengono ricomposte alla fine);
+- salva ogni conversazione nel database history e compatta la memoria vicino al contesto massimo;
+- inoltra al motore senza modifiche le richieste di servizio di Open WebUI (titoli, tag, suggerimenti);
 - se PROXY_API_KEYS è impostata, accetta solo richieste con una API key valida.
 
-La configurazione si legge da .env nella cartella del proxy (vedi .env.example).
+La configurazione è in config.py (variabili da .env o dall'ambiente, vedi .env.example).
 Avvio: python proxy.py
 """
 
@@ -21,8 +23,9 @@ import html
 import itertools
 import json
 import logging
-import os
+import queue
 import re
+import threading
 import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -30,14 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-APP_DIR = Path(__file__).resolve().parent
-
-try:  # .env va caricato prima di importare compact_tool, che legge le sue variabili all'import
-    from dotenv import load_dotenv
-
-    load_dotenv(APP_DIR / ".env")  # le variabili già presenti nell'ambiente hanno la precedenza
-except ImportError:
-    pass
+import config  # legge .env e controlla le variabili: va importato prima degli altri moduli del proxy
 
 import httpx
 from fastapi import FastAPI, Request
@@ -54,80 +50,35 @@ except ImportError:  # mcp 1.x
 import compact_tool
 import file_refs
 import progress
-from streams import StreamManager
 from announcements import AnnounceTracker, Announcer
 from compact_tool import Compactor
 from history import HistoryDB, Session
+from streams import StreamManager
 
-LLAMA_URL = os.getenv("LLAMA_URL", "http://192.168.1.10:8080")
-LLAMA_API_KEY = os.getenv("LLAMA_API_KEY", "")
-MCP_URL = os.getenv("MCP_URL", "http://192.168.1.11:8000/mcp")  # vuoto = nessun server MCP
-MCP_TRANSPORT = os.getenv("MCP_TRANSPORT", "http")               # "http" (streamable) oppure "sse"
-SYSTEM_PROMPT_FILE = os.getenv("SYSTEM_PROMPT_FILE") or str(APP_DIR / "system_prompt.txt")
-MAX_TOOL_ROUNDS = int(os.getenv("MAX_TOOL_ROUNDS", "0"))      # 0 = nessun limite ai giri di tool
-TOOL_REPEAT_LIMIT = int(os.getenv("TOOL_REPEAT_LIMIT", "3"))  # stessa chiamata e stesso risultato N volte = loop
-
-
-def env_bool(name: str, default: bool) -> bool:
-    value = os.getenv(name, "").strip().lower()
-    return default if not value else value in ("1", "true", "yes", "on")
-
-
-# Cosa vede il client, attivabile singolarmente (di default solo il ragionamento):
-# ragionamento del modello inviato al client, nel campo standard reasoning_content
-THINKING = env_bool("THINKING", True)
-# con THINKING: ogni ragionamento come blocco <think>...</think> separato, nel punto in cui avviene
-SPLIT_THINKING = env_bool("SPLIT_THINKING", False)
-THINK = THINKING and SPLIT_THINKING
-# markup che sostituisce quello nativo di Open WebUI per i tool: box <details type="tool_calls"> con immagini
-CHAT_MARKDOWN = env_bool("CHAT_MARKDOWN", False)
-# frase di inizio uso di un tool ("Cerco tra i contatti...") e avvisi del proxy (memoria compattata, ultimo giro)
-TOOL_ANNOUNCEMENTS = env_bool("TOOL_ANNOUNCEMENTS", False)
-# frasi di attesa durante ragionamenti e tool lunghi (vedi progress.py)
-PROGRESS_PHRASES = env_bool("PROGRESS_PHRASES", False)
-# Nome del modello presentato ai client (/v1/models, risposte, /props). Vuoto = quello di llama.cpp
-MODEL_NAME = os.getenv("MODEL_NAME", "Alexa").strip()
-# Variabili rinominate: vecchio nome -> nuovo
-RENAMED_VARS = {"SEND_CHAT_MARKDOWN": "CHAT_MARKDOWN e SPLIT_THINKING", "SHOW_THINKING": "THINKING",
-                "SHOW_TOOL_ANNOUNCEMENTS": "TOOL_ANNOUNCEMENTS", "SHOW_PROGRESS_PHRASES": "PROGRESS_PHRASES"}
-# Ragionamento del modello: vuoto = decidono llama.cpp, il template o il client; true/false = forzato
-_thinking = os.getenv("ENABLE_THINKING", "").strip().lower()
-ENABLE_THINKING = (True if _thinking in ("1", "true", "yes", "on")
-                   else False if _thinking in ("0", "false", "no", "off") else None)
-AUTO_COMPACT = os.getenv("AUTO_COMPACT", "1") == "1"
-ENABLE_COMPACT_TOOL = os.getenv("ENABLE_COMPACT_TOOL", "1") == "1"
-ENABLE_CONTEXT_TOOL = os.getenv("ENABLE_CONTEXT_TOOL", "1") == "1"  # tool context_status
-PROXY_HOST = os.getenv("PROXY_HOST", "0.0.0.0")
-PROXY_PORT = int(os.getenv("PROXY_PORT", "8081"))
-PROXY_API_KEYS = [k.strip() for k in os.getenv("PROXY_API_KEYS", "").split(",") if k.strip()]
-FORWARDED_ALLOW_IPS = os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1")  # IP di nginx, per loggare l'IP reale
-# Fuso orario della data e ora di inizio conversazione, scritte nel system prompt
-TIMEZONE = os.getenv("TIMEZONE", "Europe/Rome")
-# Funzioni del proxy (system prompt, tool MCP, history, compattazione, annunci...). Con false il proxy
-# inoltra /v1/chat/completions a llama.cpp senza modifiche: utile per confrontare il comportamento del modello.
-ENABLE_PROXY_FEATURES = os.getenv("ENABLE_PROXY_FEATURES", "true").strip().lower() in ("1", "true", "yes", "on")
-# Database "history": tool call, risultati e ragionamenti di ogni conversazione, per ricostruirla per intero
-ENABLE_HISTORY = os.getenv("ENABLE_HISTORY", "1") == "1"
-HISTORY_DB = os.getenv("HISTORY_DB") or str(APP_DIR / "history.db")
-# Log degli scambi (richieste del client, richieste e risposte di llama.cpp, risposte al client) in JSONL,
-# per la diagnostica. Contiene le conversazioni intere: attivarlo solo quando serve.
-LOG_EXCHANGES = os.getenv("LOG_EXCHANGES", "false").strip().lower() in ("1", "true", "yes", "on")
-# Un file per modalità, così i log dell'inoltro puro e della modalità avanzata non si mescolano
-EXCHANGE_LOG = os.getenv("EXCHANGE_LOG") or str(
-    Path(HISTORY_DB).parent / f"exchanges-{'avanzata' if ENABLE_PROXY_FEATURES else 'inoltro'}.jsonl")
-# Frasi con cui il proxy annuncia l'uso dei tool, generate dal modello: di default accanto al database history
-ANNOUNCEMENTS_FILE = os.getenv("ANNOUNCEMENTS_FILE") or str(Path(HISTORY_DB).parent / "tool_announcements.json")
-HISTORY_RETENTION_DAYS = int(os.getenv("HISTORY_RETENTION_DAYS", "90"))
-HISTORY_CHAT_ID_HEADER = os.getenv("HISTORY_CHAT_ID_HEADER", "X-OpenWebUI-Chat-Id")
-# Immagini e audio restituiti dai tool passati al modello: false per i modelli che non li accettano
-TOOL_IMAGES = os.getenv("TOOL_IMAGES", "true").strip().lower() in ("1", "true", "yes", "on")
-TOOL_AUDIO = os.getenv("TOOL_AUDIO", "true").strip().lower() in ("1", "true", "yes", "on")
+APP_DIR = config.APP_DIR
+LLAMA_URL, LLAMA_API_KEY, LLAMA_READ_TIMEOUT = config.LLAMA_URL, config.LLAMA_API_KEY, config.LLAMA_READ_TIMEOUT
+MCP_URL, MCP_TRANSPORT, MCP_TOOL_TIMEOUT = config.MCP_URL, config.MCP_TRANSPORT, config.MCP_TOOL_TIMEOUT
+SYSTEM_PROMPT_FILE = config.SYSTEM_PROMPT_FILE
+MAX_TOOL_ROUNDS, TOOL_REPEAT_LIMIT = config.MAX_TOOL_ROUNDS, config.TOOL_REPEAT_LIMIT
+THINKING, SPLIT_THINKING = config.THINKING, config.SPLIT_THINKING
+THINK = THINKING and SPLIT_THINKING  # ragionamenti come blocchi <think> separati nel testo
+CHAT_MARKDOWN, TOOL_ANNOUNCEMENTS, PROGRESS_PHRASES = (config.CHAT_MARKDOWN, config.TOOL_ANNOUNCEMENTS,
+                                                       config.PROGRESS_PHRASES)
+MODEL_NAME = config.MODEL_NAME
+ENABLE_THINKING = config.ENABLE_THINKING
+AUTO_COMPACT, ENABLE_COMPACT_TOOL, ENABLE_CONTEXT_TOOL = (config.AUTO_COMPACT, config.ENABLE_COMPACT_TOOL,
+                                                          config.ENABLE_CONTEXT_TOOL)
+PROXY_API_KEYS = config.PROXY_API_KEYS
+TIMEZONE = config.TIMEZONE
+ENABLE_PROXY_FEATURES = config.ENABLE_PROXY_FEATURES
+ENABLE_HISTORY, HISTORY_DB = config.ENABLE_HISTORY, config.HISTORY_DB
+LOG_EXCHANGES, EXCHANGE_LOG = config.LOG_EXCHANGES, config.EXCHANGE_LOG
+ANNOUNCEMENTS_FILE = config.ANNOUNCEMENTS_FILE
+HISTORY_CHAT_ID_HEADER = config.HISTORY_CHAT_ID_HEADER
+TOOL_IMAGES, TOOL_AUDIO = config.TOOL_IMAGES, config.TOOL_AUDIO
 KEEPALIVE_SECONDS = 15  # intervallo dei keepalive SSE se il client non chiede sse_ping_interval
-# Frasi di attesa (vedi progress.py): file vuoto = progress_phrases.json nella cartella del proxy,
-# altrimenti progress_phrases.example.json
-PROGRESS_PHRASES_FILE = os.getenv("PROGRESS_PHRASES_FILE", "")
 
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s")
+logging.basicConfig(level=config.LOG_LEVEL, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("proxy")
 for _noisy in ("httpx", "httpx2", "mcp"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
@@ -167,6 +118,7 @@ class McpBridge:
         self.tools: list[dict] = []
         self.names: set[str] = set()
         self.file_args: dict[str, list[str]] = {}  # tool che aprono file -> argomenti con il percorso
+        self.read_only: set[str] = set()  # tool in sola lettura per il server MCP (readOnlyHint)
         self.titles: dict[str, str] = {}
         # tutti i nomi e i titoli visti: servono a riconoscere le righe "Uso ..." nella cronologia
         self.labels: set[str] = {compact_tool.TOOL_NAME, compact_tool.TOOL_TITLE,
@@ -207,6 +159,7 @@ class McpBridge:
                     } for t in tools]
                     self.names = {t.name for t in tools}
                     self.file_args = file_tool_args(tools)
+                    self.read_only = {t.name for t in tools if is_read_only(t)}
                     self.titles = {t.name: tool_title(t) for t in tools}
                     self.labels |= self.names | set(self.titles.values())
                     self.session = session
@@ -240,21 +193,35 @@ class McpBridge:
         in `media` e nel testo restano i riferimenti ([immagine 1], [audio 1]...)."""
         if self.session is not None and name not in self.names:
             return f"ERRORE: il tool '{name}' non esiste. Tool disponibili: {', '.join(sorted(self.names))}"
-        for attempt in (1, 2):  # al primo errore si riconnette e riprova una volta
+        # al primo errore si riconnette; ripete la chiamata solo per i tool in sola lettura: un tool che
+        # modifica qualcosa (es. invia un'email) potrebbe essere già stato eseguito dal server
+        attempts = (1, 2) if name in self.read_only else (1,)
+        for attempt in attempts:
             if not await self._wait_ready():
                 return "ERRORE: server MCP non disponibile."
             session = self.session
             try:
-                res = await session.call_tool(name, args)
+                if MCP_TOOL_TIMEOUT > 0:
+                    res = await asyncio.wait_for(session.call_tool(name, args), MCP_TOOL_TIMEOUT)
+                else:
+                    res = await session.call_tool(name, args)
                 break
+            except asyncio.TimeoutError:  # la chiamata viene annullata: il server riceve notifications/cancelled
+                log.warning("tool %s annullato: nessun risultato dopo %.0f s (MCP_TOOL_TIMEOUT)", name, MCP_TOOL_TIMEOUT)
+                return (f"ERRORE: lo strumento {name} non ha risposto entro {MCP_TOOL_TIMEOUT:.0f} secondi ed è stato "
+                        "annullato: l'operazione potrebbe essere stata eseguita in tutto o in parte.")
             except Exception as e:  # noqa: BLE001
-                if attempt == 2:
-                    return f"ERRORE durante l'esecuzione di {name}: {e}"
-                log.warning("chiamata MCP fallita (%s): mi riconnetto e riprovo", e)
                 if self.session is session:
                     self.session = None
                     self._ready.clear()
                     self._reset.set()
+                if attempt == attempts[-1]:
+                    log.warning("chiamata MCP a %s fallita (%s)", name, e)
+                    if name in self.read_only:
+                        return f"ERRORE durante l'esecuzione di {name}: {e}"
+                    return (f"ERRORE: connessione al server MCP persa durante l'esecuzione di {name} ({e}). "
+                            "L'operazione potrebbe essere stata eseguita o no: verifica prima di ripeterla.")
+                log.warning("chiamata MCP fallita (%s): mi riconnetto e riprovo (tool in sola lettura)", e)
         contents = getattr(res, "content", None) or []
         start = len(media.parts)
         parts = [media.convert(c) for c in contents]
@@ -266,12 +233,16 @@ class McpBridge:
         return ("ERRORE: " if is_error else "") + ("\n".join(parts) or "(nessun output)")
 
 
+def is_read_only(t) -> bool:
+    ann = getattr(t, "annotations", None)
+    return bool(getattr(ann, "read_only_hint", None) or getattr(ann, "readOnlyHint", None))
+
+
 def file_tool_args(tools) -> dict[str, list[str]]:
     """Tool che aprono file: in sola lettura per il server MCP e con un argomento con il percorso."""
     out = {}
     for t in tools:
-        ann = getattr(t, "annotations", None)
-        if not (getattr(ann, "read_only_hint", None) or getattr(ann, "readOnlyHint", None)):
+        if not is_read_only(t):
             continue
         schema = getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {}
         if args := file_refs.path_args((schema.get("properties") or {}).keys()):
@@ -420,9 +391,11 @@ state: dict = {}
 @asynccontextmanager
 async def lifespan(app):
     headers = {"Authorization": f"Bearer {LLAMA_API_KEY}"} if LLAMA_API_KEY else {}
-    async with httpx.AsyncClient(base_url=LLAMA_URL, timeout=httpx.Timeout(None, connect=10), headers=headers) as http:
+    # read: secondi senza dati dal motore oltre i quali la richiesta è considerata bloccata
+    timeout = httpx.Timeout(connect=10, read=LLAMA_READ_TIMEOUT, write=120, pool=None)
+    async with httpx.AsyncClient(base_url=LLAMA_URL, timeout=timeout, headers=headers) as http:
         state["announcer"] = Announcer(ANNOUNCEMENTS_FILE, http)
-        state["progress_phrases"] = progress.load_phrases(PROGRESS_PHRASES_FILE)
+        state["progress_phrases"] = progress.load_phrases(config.PROGRESS_PHRASES_FILE)
         mcp = McpBridge(MCP_URL, MCP_TRANSPORT)
         if ENABLE_PROXY_FEATURES:
             mcp.start()
@@ -433,19 +406,35 @@ async def lifespan(app):
                  f", modello presentato come '{MODEL_NAME}'" if MODEL_NAME else "")
         log.info("funzioni del proxy %s; log degli scambi %s", "attive" if ENABLE_PROXY_FEATURES
                  else "disattivate (inoltro puro a llama.cpp)", EXCHANGE_LOG if LOG_EXCHANGES else "disattivato")
-        history = None
+        history, purge = None, None
         if ENABLE_HISTORY:
             try:
-                history = HistoryDB(HISTORY_DB, HISTORY_RETENTION_DAYS, user_key)
+                history = HistoryDB(HISTORY_DB, config.HISTORY_RETENTION_DAYS, user_key)
             except Exception as e:  # noqa: BLE001  senza database il proxy funziona comunque
                 log.error("database history non disponibile (%s: %s): continuo senza history", HISTORY_DB, e)
+        if history is not None and config.HISTORY_RETENTION_DAYS > 0:
+            purge = asyncio.create_task(purge_history(history))
         streams = StreamManager()
         streams.start()
         state.update(http=http, mcp=mcp, compactor=Compactor(http), system_prompt=load_system_prompt(),
                      history=history, streams=streams)
         yield
+        if purge:
+            purge.cancel()
         await streams.stop()
         await mcp.stop()
+        EXCHANGE_WRITER.stop()
+
+
+async def purge_history(history: HistoryDB):
+    """Elimina periodicamente le conversazioni non usate da più di HISTORY_RETENTION_DAYS giorni (il servizio
+    può restare acceso per mesi: la pulizia solo all'avvio non basterebbe)."""
+    while True:
+        await asyncio.sleep(config.HISTORY_PURGE_HOURS * 3600)
+        try:
+            await asyncio.to_thread(history.purge, config.HISTORY_RETENTION_DAYS)
+        except Exception:  # noqa: BLE001
+            log.exception("pulizia del database history non riuscita")
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -550,7 +539,7 @@ def prepare_body(raw: dict):
         server_tools.append(compact_tool.CONTEXT_TOOL_SCHEMA)
     if server_tools:
         body["tools"] = server_tools
-    return body, stream, include_usage, set()
+    return body, stream, include_usage
 
 
 def visible_text(msg: dict) -> str:
@@ -570,20 +559,33 @@ def user_key(msg: dict) -> str:
     return key
 
 
-def open_session(raw_messages: list[dict], chat_id: str | None) -> Session:
+def client_chat_id(req: Request) -> str | None:
+    """Id della chat inviato dal client: X-OpenWebUI-Chat-Id (Open WebUI, HISTORY_CHAT_ID_HEADER) oppure
+    X-Conversation-Id (interfaccia web di llama.cpp, nella forma "<chat>::<modello>")."""
+    if chat_id := req.headers.get(HISTORY_CHAT_ID_HEADER):
+        return chat_id
+    if conv := req.headers.get(STREAM_ID_HEADER):
+        return "llamacpp:" + conv.split("::", 1)[0]
+    return None
+
+
+async def open_session(raw_messages: list[dict], chat_id: str | None) -> Session:
     """Sessione della richiesta: la conversazione viene riconosciuta dai messaggi dell'utente (più l'id della
-    chat, se il client lo invia) e ricostruita dal database history. Senza memoria solo se il database non
-    è disponibile o se l'ultimo messaggio non è dell'utente."""
+    chat, se il client lo invia, altrimenti l'ultima risposta rimandata) e ricostruita dal database history.
+    Senza memoria solo se il database non è disponibile o se l'ultimo messaggio non è dell'utente."""
     cleaned = [m for m in clean_history(raw_messages or []) if m.get("role") not in ("system", "developer")]
     history: HistoryDB | None = state["history"]
     if history is None or not cleaned or cleaned[-1].get("role") != "user":
         return Session(None, None, 0, messages=cleaned)
     keys = [user_key(m) for m in cleaned if m.get("role") == "user"]
-    return history.open(keys, cleaned[:-1], cleaned[-1], chat_id)
+    last_reply = next((visible_text(m) for m in reversed(cleaned[:-1])
+                       if m.get("role") == "assistant" and not m.get("tool_calls")), None)
+    return await asyncio.to_thread(history.open, keys, cleaned[:-1], cleaned[-1], chat_id, last_reply)
 
 
 def save_session(session: Session):
-    """Salva il turno nel database history (se la sessione ne ha uno)."""
+    """Salva il turno nel database history (se la sessione ne ha uno). Versione immediata: per lo Stop,
+    dove un'attesa verrebbe annullata insieme alla richiesta."""
     if session.db is None or session.saved:
         return
     try:
@@ -592,12 +594,11 @@ def save_session(session: Session):
         log.exception("salvataggio della conversazione %s non riuscito", session.conv_id)
 
 
-def split_calls(calls, client_names):
-    """Divide le tool call in (lato proxy, lato client). I nomi sconosciuti vanno al proxy,
-    che risponde al modello con un errore e gli permette di correggersi."""
-    server = [c for c in calls if c["function"]["name"] not in client_names]
-    client = [c for c in calls if c["function"]["name"] in client_names]
-    return server, client
+async def save_session_async(session: Session):
+    """Salva il turno in un thread: un turno grande (immagini, risultati lunghi) non blocca le altre richieste."""
+    if session.db is None or session.saved:
+        return
+    await asyncio.to_thread(save_session, session)
 
 
 def status_line(text: str) -> str:
@@ -627,7 +628,10 @@ def conversation_id_line(session: Session) -> str:
     """ID della conversazione nel database history, per i tool del server MCP che lo richiedono."""
     if session.db is None or not session.conv_id:
         return ""
-    return f"ID della conversazione: {session.conv_id}. Usalo quando uno strumento richiede l'ID della conversazione."
+    # ID della conversazione d'origine: resta lo stesso nei rami (Rigenera, modifica di un messaggio), così i
+    # tool che lo usano (es. cartella di lavoro) ritrovano i file della conversazione
+    return (f"ID della conversazione: {session.root_id}. Usalo quando uno strumento richiede l'ID della "
+            "conversazione.")
 
 
 def system_messages(session: Session) -> list[dict]:
@@ -745,7 +749,12 @@ TOOL_INTERRUPTED = ("ERRORE: strumento interrotto dall'utente (tasto Stop) prima
 INTERRUPTED_NOTE = "(Risposta interrotta dall'utente con il tasto Stop: l'operazione non è stata completata.)"
 
 
-def record_interrupted_tools(session: Session, assistant_msg: dict, calls: list[dict], run: ToolRun):
+TOOL_CANCELLED = ("ERRORE: esecuzione dello strumento annullata prima del risultato: l'operazione potrebbe "
+                  "essere stata eseguita in tutto o in parte.")
+
+
+def record_interrupted_tools(session: Session, assistant_msg: dict, calls: list[dict], run: ToolRun,
+                             message: str = TOOL_INTERRUPTED):
     """Stop durante i tool: la chiamata resta nella cronologia, con i risultati dei tool già conclusi e
     l'interruzione per gli altri, così al turno successivo il modello sa cosa è stato fatto."""
     if run.recorded:
@@ -754,7 +763,7 @@ def record_interrupted_tools(session: Session, assistant_msg: dict, calls: list[
     session.add(assistant_msg)
     for i, c in enumerate(calls):
         session.add({"role": "tool", "tool_call_id": c["id"],
-                     "content": run.results[i] if i < len(run.results) else TOOL_INTERRUPTED})
+                     "content": run.results[i] if i < len(run.results) else message})
     log.info("tool interrotti dall'utente: %s", ", ".join(c["function"]["name"] for c in calls[len(run.results):]))
 
 
@@ -872,7 +881,15 @@ def extract_text_tool_calls(text: str, tools: list[dict]) -> list[dict]:
 
 
 def recover_text_tool_calls(reasoning: str, content: str, tools: list[dict]) -> list[dict]:
-    calls = extract_text_tool_calls(f"{reasoning}\n{content}", tools)
+    """Chiamate scritte come testo: quelle nella risposta vengono eseguite; quelle nel ragionamento solo se il
+    tool è in sola lettura, perché lì il modello può anche solo valutare un'azione senza volerla eseguire."""
+    safe = state["mcp"].read_only | {compact_tool.CONTEXT_TOOL_NAME}
+    from_reasoning = extract_text_tool_calls(reasoning, tools)
+    skipped = [c["function"]["name"] for c in from_reasoning if c["function"]["name"] not in safe]
+    if skipped:
+        log.warning("tool call scritte nel ragionamento e non eseguite (il tool modifica qualcosa): %s",
+                    ", ".join(skipped))
+    calls = extract_text_tool_calls(content, tools) + [c for c in from_reasoning if c["function"]["name"] in safe]
     if calls:
         log.warning("il modello ha scritto %d tool call come testo (nel ragionamento o nella risposta) "
                     "invece che come tool call: le eseguo comunque (%s)", len(calls),
@@ -1088,18 +1105,46 @@ def _shrink(obj):
     return obj
 
 
+class ExchangeWriter:
+    """Scrive il log degli scambi da un thread separato: la serializzazione e la scrittura di richieste grandi
+    non bloccano le altre richieste."""
+
+    def __init__(self, path: str):
+        self.path, self.queue, self.thread = path, queue.Queue(), None
+
+    def put(self, item):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, name="log-scambi", daemon=True)
+            self.thread.start()
+        self.queue.put(item)
+
+    def stop(self):
+        if self.thread is not None:
+            self.queue.put(None)
+            self.thread.join(timeout=5)
+
+    def _run(self):
+        while (item := self.queue.get()) is not None:
+            event, request_id, data, ts = item
+            try:
+                line = json.dumps({"ts": ts, "request_id": request_id,
+                                   "modalita": "avanzata" if ENABLE_PROXY_FEATURES else "inoltro", "evento": event,
+                                   "dati": _shrink(data)}, ensure_ascii=False)
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except (OSError, TypeError, ValueError) as e:
+                log.error("impossibile scrivere il log degli scambi %s: %s", self.path, e)
+
+
+EXCHANGE_WRITER = ExchangeWriter(EXCHANGE_LOG)
+
+
 def log_exchange(event: str, request_id: str, data):
     """Una riga JSON per evento: client_request, llama_request, llama_response, client_response."""
-    if not LOG_EXCHANGES:
-        return
-    line = json.dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "request_id": request_id,
-                       "modalita": "avanzata" if ENABLE_PROXY_FEATURES else "inoltro", "evento": event,
-                       "dati": _shrink(data)}, ensure_ascii=False)
-    try:
-        with open(EXCHANGE_LOG, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except OSError as e:
-        log.error("impossibile scrivere il log degli scambi %s: %s", EXCHANGE_LOG, e)
+    if LOG_EXCHANGES:
+        # copia superficiale: il body della richiesta riceve una nuova lista di messaggi a ogni giro
+        EXCHANGE_WRITER.put((event, request_id, dict(data) if isinstance(data, dict) else data,
+                             time.strftime("%Y-%m-%d %H:%M:%S")))
 
 
 class StreamAccumulator:
@@ -1179,128 +1224,110 @@ async def forward_chat(raw: dict, request_id: str, conv_header: str | None = Non
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+# Richieste di servizio di Open WebUI (titolo, tag, domande suggerite, query di ricerca, completamento,
+# emoji, scelta dei tool): il prompt inizia con una di queste frasi. Non sono conversazioni dell'utente.
+SERVICE_TASK_PREFIXES = ("### Task:", "Your task is to reflect the speaker's likely facial expression",
+                         "Available Tools:")
+
+
+def is_service_task(raw: dict) -> bool:
+    """Richiesta di servizio di un client (es. Open WebUI genera titolo, tag e suggerimenti dopo ogni risposta):
+    un solo messaggio dell'utente, nessuna risposta, e un messaggio che inizia con il prompt di un'attività."""
+    msgs = [m for m in raw.get("messages") or [] if isinstance(m, dict)]
+    if sum(1 for m in msgs if m.get("role") == "user") != 1 or any(m.get("role") == "assistant" for m in msgs):
+        return False
+    return any(compact_tool.msg_text(m).lstrip().startswith(SERVICE_TASK_PREFIXES) for m in msgs)
+
+
+def service_body(raw: dict) -> dict:
+    """Richiesta di servizio inoltrata al motore così com'è, senza tool e senza ragionamento: non serve, e con un
+    motore a uno slot ogni token in più toglie dalla cache la conversazione vera."""
+    body = {k: v for k, v in raw.items() if k not in ("tools", "tool_choice")}
+    body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": False}
+    return body
+
+
 @app.post("/v1/chat/completions")
+@app.post("/chat/completions")
 async def chat(req: Request):
-    raw = await req.json()
+    try:
+        raw = await req.json()
+    except ValueError:
+        return llama_error(400, "il corpo della richiesta non è JSON valido")
+    if not isinstance(raw, dict):
+        return llama_error(400, "il corpo della richiesta deve essere un oggetto JSON")
     request_id = uuid.uuid4().hex[:12]
     log_exchange("client_request", request_id, raw)
     if not ENABLE_PROXY_FEATURES:
         return await forward_chat(raw, request_id, req.headers.get(STREAM_ID_HEADER))
-    if MODEL_NAME and raw.get("model") == MODEL_NAME:  # nome presentato ai client -> modello di llama.cpp
+    if MODEL_NAME and raw.get("model") == MODEL_NAME:  # nome presentato ai client -> modello del motore
         if real := await llama_model_id():
             raw["model"] = real
         else:
             raw.pop("model")
-    body, stream, include_usage, client_names = prepare_body(raw)
-    session = open_session(raw.get("messages") or [], req.headers.get(HISTORY_CHAT_ID_HEADER))
+    if is_service_task(raw):
+        log.info("richiesta di servizio del client (titolo, tag, suggerimenti...): inoltrata senza tool né history")
+        return await forward_chat(service_body(raw), request_id)
+    body, stream, include_usage = prepare_body(raw)
+    session = await open_session(raw.get("messages") or [], client_chat_id(req))
     if stream:
-        source = chat_stream(body, session, client_names, include_usage, request_id)
+        source = chat_stream(body, session, include_usage, request_id)
         if key := req.headers.get(STREAM_ID_HEADER):  # stream riprendibile (interfaccia web di llama.cpp)
             # la risposta viene prodotta in background nel buffer della sessione e il client la legge da lì
             source = (await state["streams"].start_stream(key, source)).read(0)
         return StreamingResponse(source, media_type="text/event-stream", headers=SSE_HEADERS)
-    return await chat_once(body, session, client_names, request_id)
+    return await chat_once(req, body, session, request_id)
 
 
-async def chat_once(body, session: Session, client_names, request_id: str = ""):
-    """Versione non-streaming: il ciclo dei tool avviene tutto prima di rispondere."""
-    body["stream"] = False
-    data = None
-    stats = RunStats()
-    tools_done, limit_hit, rnd, thought = 0, False, 0, ""
-    repeats, repeated = RepeatDetector(), None
-    announce = announce_tracker()
-    segments: list[str] = []    # testo visibile, nell'ordine in cui è avvenuto
-    reasonings: list[str] = []  # ragionamenti per reasoning_content (THINKING senza SPLIT_THINKING)
+async def chat_once(req: Request, body: dict, session: Session, request_id: str):
+    """Risposta non in streaming: lo stesso ciclo dello streaming (tool, compattazione, annunci, box), ricomposto
+    alla fine in un'unica risposta. Se il client si disconnette il ciclo si ferma come con lo Stop."""
+    task = asyncio.create_task(collect_stream(chat_stream(body, session, True, request_id, interactive=False)))
+    watcher = asyncio.create_task(wait_disconnect(req))
+    await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
+    if task.done():
+        watcher.cancel()
+        return task.result()
+    task.cancel()  # il client ha chiuso la connessione: come lo Stop
+    with contextlib.suppress(BaseException):
+        await task
+    return Response(status_code=499)
 
-    def add_reasoning(text):
-        if text and THINKING:
-            if THINK:
-                segments.append(f"<think>\n{text}\n</think>")
-            else:
-                reasonings.append(text)
 
-    def add_status(text):
-        if TOOL_ANNOUNCEMENTS:
-            segments.append(text)
+async def wait_disconnect(req: Request):
+    """Attende che il client chiuda la connessione (come fa Starlette per lo streaming: il controllo rapido
+    is_disconnected() non la vede, perché a richiesta letta il server smette di ascoltare la connessione)."""
+    while (await req.receive()).get("type") != "http.disconnect":
+        pass
 
-    for rnd in tool_rounds():
-        if (repeated or MAX_TOOL_ROUNDS > 0 and rnd == MAX_TOOL_ROUNDS - 1) and body.get("tools") and not limit_hit:
-            add_status(force_final_round(body, session, repeated))  # ultimo giro: obbliga una risposta testuale
-            limit_hit = True
-        info = await prepare_round(body, session)
-        if compaction_changed(info) and not CHAT_MARKDOWN:
-            add_status(COMPACT_START)
-        if box := compact_box(info):
-            segments.append(box)
-        reload, session.reload_tokens = session.reload_tokens, None
-        if reload is not None:
-            if CHAT_MARKDOWN:
-                segments.append(reload_start_box(reload))
-            else:
-                add_status(COMPACT_RELOAD)
-        log_exchange("llama_request", request_id, body)
-        t_request = time.monotonic()
-        r = await state["http"].post("/v1/chat/completions", json=body)
-        if reload is not None and r.status_code == 200:
-            if CHAT_MARKDOWN:
-                segments.append(reload_box(reload, time.monotonic() - t_request))
-            else:
-                add_status(COMPACT_LOADED)
-        try:
-            log_exchange("llama_response", request_id, {"status": r.status_code, "risposta": r.json()})
-        except ValueError:
-            log_exchange("llama_response", request_id, {"status": r.status_code, "risposta": r.text})
-        if r.status_code != 200:
-            if tools_done:  # i tool eseguiti hanno avuto effetti: la conversazione li deve ricordare
-                save_session(session)
-            return Response(r.content, r.status_code, media_type=r.headers.get("content-type"))
-        data = r.json()
-        stats.see(data)
-        state["compactor"].calibrate(body["messages"], body.get("tools"), body.get("model"),
-                                     (data.get("usage") or {}).get("prompt_tokens") or 0)
-        msg = data["choices"][0]["message"]
-        thought = msg.pop("reasoning_content", None) or msg.pop("reasoning", None) or ""
-        if body.get("tool_choice") == "none":  # giro senza tool: eventuali chiamate vengono ignorate
-            msg.pop("tool_calls", None)
-        elif not msg.get("tool_calls") and body.get("tools"):
-            if recovered := recover_text_tool_calls(thought, msg.get("content") or "", body["tools"]):
-                msg["tool_calls"] = recovered
-                msg["content"] = TEXT_TOOL_CALL_RE.sub("", msg.get("content") or "").strip()
-        server, client = split_calls(msg.get("tool_calls") or [], client_names)
-        add_reasoning(thought)
-        if msg.get("content"):
-            segments.append(msg["content"])
-        if client or not server:
-            if client:
-                msg["tool_calls"] = client
-            break
-        stats.end_round()
-        for c in server:
-            c["id"] = c.get("id") or f"call_{uuid.uuid4().hex[:24]}"
-        if phrase := announce.text(server):
-            add_status(phrase)
-        results = await execute_server_tools(
-            body, session, assistant_tool_message(msg.get("content") or "", server, thought), server)
-        tools_done += len(server)
-        repeated = repeats.add(server, results)
-        if CHAT_MARKDOWN:
-            segments.append("\n".join(tool_box(c, r, i) for c, r, i in zip(server, results, results.images)))
 
-    msg = data["choices"][0]["message"]
-    log_response_end(rnd + 1, tools_done, data["choices"][0].get("finish_reason"), msg.get("content") or "",
-                     thought, limit_hit)
-    session.add(final_assistant_message(msg.get("content") or "", thought))
-    if segments:
-        msg["content"] = "\n\n".join(segments)
-    if reasonings:
-        msg["reasoning_content"] = "\n\n".join(reasonings)
-    if MODEL_NAME:
-        data["model"] = MODEL_NAME
-    data.update(stats.fields())
-    save_session(session)
-    log_exchange("client_response", request_id, data)
-    return JSONResponse(data)
+async def collect_stream(source) -> Response:
+    """Ricompone in una risposta chat.completion gli eventi SSE prodotti da chat_stream."""
+    content, reasoning, finish, extra, error = [], [], None, {}, None
+    meta = {"id": f"chatcmpl-{uuid.uuid4().hex}", "created": int(time.time()), "model": MODEL_NAME or "llama.cpp"}
+    async for out in source:
+        for line in out.splitlines():
+            if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                continue
+            data = json.loads(line[5:])
+            if "error" in data:
+                error = data["error"]
+                continue
+            meta.update({k: data[k] for k in ("id", "created", "model") if k in data})
+            extra.update({k: data[k] for k in ("usage", "timings") if data.get(k)})
+            for ch in data.get("choices") or []:
+                delta = ch.get("delta") or {}
+                content.append(delta.get("content") or "")
+                reasoning.append(delta.get("reasoning_content") or delta.get("reasoning") or "")
+                finish = ch.get("finish_reason") or finish
+    if error is not None:
+        code = error.get("code") if isinstance(error, dict) else None
+        return JSONResponse({"error": error}, status_code=code if isinstance(code, int) and code >= 400 else 500)
+    message = {"role": "assistant", "content": "".join(content)}
+    if "".join(reasoning):
+        message["reasoning_content"] = "".join(reasoning)
+    return JSONResponse({**meta, "object": "chat.completion",
+                         "choices": [{"index": 0, "message": message, "finish_reason": finish or "stop"}], **extra})
 
 
 async def with_ticks(source, timeout):
@@ -1329,12 +1356,13 @@ async def with_ticks(source, timeout):
                 await pending
 
 
-async def chat_stream(body, session: Session, client_names, include_usage, request_id: str = ""):
+async def chat_stream(body, session: Session, include_usage, request_id: str = "", interactive: bool = True):
     """Streaming reale: inoltra i token man mano, trattiene le tool call, esegue i tool MCP
-    e continua lo stesso flusso SSE con il giro successivo. A fine risposta (o se il client si
-    disconnette dopo aver ricevuto qualcosa) il turno viene salvato nel database history."""
+    e continua lo stesso flusso SSE con il giro successivo. A fine risposta, se il client si
+    disconnette o preme Stop, e anche dopo un errore, il turno viene salvato nel database history.
+    interactive=False (risposte non in streaming): niente frasi di attesa."""
     sent: list[str] = []  # testo inviato al client, per riconoscere la conversazione al turno successivo
-    inner = _chat_stream(body, session, client_names, include_usage, sent, request_id)
+    inner = _chat_stream(body, session, include_usage, sent, request_id, interactive)
     interrupted = False
     try:
         async for out in inner:
@@ -1342,6 +1370,9 @@ async def chat_stream(body, session: Session, client_names, include_usage, reque
     except (GeneratorExit, asyncio.CancelledError):  # Stop: client disconnesso o DELETE /v1/stream
         interrupted = True
         raise
+    except Exception as e:  # noqa: BLE001  errore imprevisto: il client riceve un errore leggibile, non uno stream troncato
+        log.exception("errore durante la risposta")
+        yield sse({"error": {"message": f"errore interno del proxy: {e}", "code": 500}}) + DONE
     finally:
         if interrupted:
             with contextlib.suppress(BaseException):
@@ -1349,12 +1380,14 @@ async def chat_stream(body, session: Session, client_names, include_usage, reque
             if not session.saved:
                 mark_interrupted(session)
                 log.info("risposta interrotta dall'utente (Stop)")
-        if interrupted or sent or session.pending[1:]:
-            save_session(session)
+            save_session(session)  # immediato: un'attesa qui verrebbe annullata insieme alla richiesta
+        elif sent or session.pending[1:]:
+            await save_session_async(session)
         log_exchange("client_response", request_id, {"content": "".join(sent), "interrotta": interrupted})
 
 
-async def _chat_stream(body, session: Session, client_names, include_usage, sent: list[str], request_id: str = ""):
+async def _chat_stream(body, session: Session, include_usage, sent: list[str], request_id: str = "",
+                       interactive: bool = True):
     cid = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     model = body.get("model") or "llama.cpp"
@@ -1461,7 +1494,8 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
     tools_done, limit_hit = 0, False
     repeats, repeated = RepeatDetector(), None
     announce = announce_tracker()
-    progress_timer = progress.Progress(state.get("progress_phrases") or {} if PROGRESS_PHRASES else {})
+    progress_timer = progress.Progress(state.get("progress_phrases") or {}
+                                       if PROGRESS_PHRASES and interactive else {})
 
     for rnd in tool_rounds():
         if (repeated or MAX_TOOL_ROUNDS > 0 and rnd == MAX_TOOL_ROUNDS - 1) and body.get("tools") and not limit_hit:
@@ -1522,7 +1556,11 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
                     payload = line[5:].strip()
                     if payload == "[DONE]":
                         break
-                    data = json.loads(payload)
+                    try:
+                        data = json.loads(payload)
+                    except json.JSONDecodeError:
+                        log.warning("riga non valida dal motore d'inferenza, ignorata: %r", payload[:200])
+                        continue
                     if "error" in data:
                         yield sse(data) + DONE
                         return
@@ -1610,18 +1648,14 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
                 text_parts = [TEXT_TOOL_CALL_RE.sub("", "".join(text_parts)).strip()]
         for c in tool_calls:
             c["id"] = c["id"] or f"call_{uuid.uuid4().hex[:24]}"
-        server, client = split_calls(tool_calls, client_names)
+        server = tool_calls
 
-        if client or not server:  # risposta finale, oppure tool che deve eseguire il client
+        if not server:  # risposta finale
             log_response_end(rnd + 1, tools_done, finish, "".join(text_parts), "".join(thought_parts), limit_hit)
-            if not client:
-                session.add(final_assistant_message("".join(text_parts), "".join(thought_parts)))
-            if client:
-                yield chunk({"tool_calls": [{**c, "index": i} for i, c in enumerate(client)]})
-                finish = "tool_calls"
-            elif finish == "tool_calls":
+            session.add(final_assistant_message("".join(text_parts), "".join(thought_parts)))
+            if finish == "tool_calls":
                 finish = "stop"
-            save_session(session)  # prima della fine dello stream: il client può subito riprendere
+            await save_session_async(session)  # prima della fine dello stream: il client può subito riprendere
             yield chunk({}, finish or "stop", extra=stats.fields())
             if include_usage and stats.usage():
                 yield sse({"id": cid, "object": "chat.completion.chunk", "created": created,
@@ -1647,8 +1681,12 @@ async def _chat_stream(body, session: Session, client_names, include_usage, sent
                 task.cancel()  # la chiamata MCP viene annullata: il server riceve notifications/cancelled
                 record_interrupted_tools(session, assistant, server, run)
             raise
+        if task.cancelled():  # annullato non dal client (es. dalla libreria MCP): resta nella cronologia
+            record_interrupted_tools(session, assistant, server, run, TOOL_CANCELLED)
+            yield error("esecuzione dei tool annullata")
+            return
         if task.exception():
-            log.exception("errore nell'esecuzione dei tool", exc_info=task.exception())
+            log.error("errore nell'esecuzione dei tool", exc_info=task.exception())
             yield error(f"errore nell'esecuzione dei tool: {task.exception()}")
             return
         repeated = repeats.add(server, task.result())
@@ -1736,17 +1774,19 @@ async def llama_model_id() -> str | None:
 @app.get("/v1/models")
 @app.get("/models")
 async def models(req: Request):
-    """Elenco dei modelli di llama.cpp; con MODEL_NAME il modello compare con quel nome."""
+    """Elenco dei modelli del motore. Senza MODEL_NAME i nomi sono quelli del motore; con MODEL_NAME il primo
+    modello compare con quel nome e gli altri restano visibili."""
     r = await state["http"].get(req.url.path, params=req.query_params)
     if not (MODEL_NAME and ENABLE_PROXY_FEATURES) or r.status_code != 200:
         return Response(r.content, r.status_code, media_type=r.headers.get("content-type"))
     data = r.json()
     real = (data.get("data") or [{}])[0].get("id")
     state["llama_model"] = state.get("llama_model") or real
+    # il primo modello (quello che il proxy usa) prende il nome scelto, gli altri restano com'erano
     if data.get("data"):
-        data["data"] = [{**data["data"][0], "id": MODEL_NAME}]
+        data["data"] = [{**data["data"][0], "id": MODEL_NAME}] + data["data"][1:]
     if data.get("models"):  # formato stile Ollama di llama.cpp
-        data["models"] = [{**data["models"][0], "name": MODEL_NAME, "model": MODEL_NAME}]
+        data["models"] = [{**data["models"][0], "name": MODEL_NAME, "model": MODEL_NAME}] + data["models"][1:]
     return JSONResponse(data)
 
 
@@ -1784,14 +1824,16 @@ async def passthrough(path: str, req: Request):
 
 
 if __name__ == "__main__":
+    import os
+
     import uvicorn
 
-    for old in ("TOOL_STATUS", "REASONING_FORMAT"):
-        if os.getenv(old):
-            log.warning("%s non è più usata: vedi TOOL_ANNOUNCEMENTS, THINKING, SPLIT_THINKING e CHAT_MARKDOWN", old)
-    for old, new in RENAMED_VARS.items():
+    for old, new in config.RENAMED_VARS.items():
         if os.getenv(old):
             log.warning("%s non è più usata, viene ignorata: ora si chiama %s (vedi README)", old, new)
     if not PROXY_API_KEYS:
         log.warning("PROXY_API_KEYS non impostata: il proxy accetta richieste da chiunque lo raggiunga")
-    uvicorn.run(app, host=PROXY_HOST, port=PROXY_PORT, proxy_headers=True, forwarded_allow_ips=FORWARDED_ALLOW_IPS)
+    if not MCP_URL:
+        log.warning("MCP_URL non impostata: nessun server MCP, il modello avrà solo i tool del proxy")
+    uvicorn.run(app, host=config.PROXY_HOST, port=config.PROXY_PORT, proxy_headers=True,
+                forwarded_allow_ips=config.FORWARDED_ALLOW_IPS)

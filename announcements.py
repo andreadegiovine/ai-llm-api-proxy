@@ -27,13 +27,15 @@ from pathlib import Path
 
 import httpx
 
+import config
+
 log = logging.getLogger("announcements")
 
 BATCH_SIZE = 5  # tool per richiesta
 MAX_TOKENS = 8192  # spazio per l'eventuale ragionamento e per la risposta
 # Ragionamento durante la generazione: frasi un po' più curate, ma molto più lento (anche 15 minuti per
 # gruppo di 5 tool, con llama.cpp occupato). Di default disattivato: il prompt contiene già regole ed esempi.
-THINKING = os.getenv("ANNOUNCEMENTS_THINKING", "false").strip().lower() in ("1", "true", "yes", "on")
+THINKING = config.ANNOUNCEMENTS_THINKING
 
 GENERIC_PHRASES = ["Un attimo...", "Ci lavoro...", "Verifico subito...", "Controllo...", "Un momento..."]
 COMPACT_PHRASES = ["Compatto la chat..."]

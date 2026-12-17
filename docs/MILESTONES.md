@@ -395,12 +395,31 @@ _2026-12-16_
 - [x] `CHAT_MARKDOWN=false` con `TOOL_ANNOUNCEMENTS=true`: «Compatto la chat...» all'inizio della compattazione, «Ricarico la chat compattata...» alla fine, «Chat compattata caricata...» a rilettura finita
 - [x] Il contesto mostrato da Open WebUI (90000) non dipende dal proxy: `/v1/models` riporta 100000; va controllato nei parametri del modello in Open WebUI
 
+### M42 · Revisione del codice: affidabilità, sicurezza, test
+_2026-12-17_
+
+- [x] Richieste di servizio di Open WebUI (titolo, tag, domande suggerite, query, completamento, emoji, scelta dei tool: prompt che inizia con `### Task:` o con le frasi fisse di Open WebUI) inoltrate al motore senza system prompt, tool, history e ragionamento: prima creavano conversazioni nel database, avevano i tool e, con un motore a uno slot, toglievano dalla cache la conversazione vera
+- [x] Numeri dei messaggi assegnati al salvataggio; se un'altra richiesta ha già salvato lo stesso turno (es. Rigenera durante la risposta) questo diventa un ramo invece di andare perso
+- [x] Riconoscimento della conversazione: `X-Conversation-Id` dell'interfaccia di llama.cpp usato come id della chat; per i client senza id (es. strata, verificato: non invia nessun identificativo) la conversazione trovata dai messaggi dell'utente vale solo se coincide anche l'ultima risposta rimandata
+- [x] ID della conversazione nel system prompt stabile nei rami: quello della conversazione d'origine (cartella di lavoro dei tool)
+- [x] Timeout: `MCP_TOOL_TIMEOUT` (600 s, tool annullato) e `LLAMA_READ_TIMEOUT` (900 s senza dati dal motore); dopo una connessione persa la chiamata viene ripetuta solo per i tool in sola lettura
+- [x] Stream robusto: righe non JSON del motore ignorate, errori imprevisti inviati al client come errore leggibile con `[DONE]`, tool annullati non dal client registrati nella cronologia
+- [x] Tool call scritte nel ragionamento eseguite solo se il tool è in sola lettura
+- [x] `/chat/completions` (senza `/v1`) gestito dal proxy come `/v1/chat/completions`
+- [x] Riassunto della compattazione in un messaggio dopo il system prompt: system prompt e definizioni dei tool restano in cache
+- [x] Stima dei token: immagini e audio in base64 contano un numero fisso di token
+- [x] Database e log degli scambi scritti fuori dal ciclo principale (thread); pulizia del database anche periodica (`HISTORY_PURGE_HOURS`) con recupero dello spazio
+- [x] Risposte non in streaming: stesso ciclo dello streaming (prima un ciclo duplicato) e interruzione quando il client chiude la connessione
+- [x] `config.py`: tutte le variabili lette e controllate in un solo punto, con messaggio chiaro per i valori non validi; `LLAMA_URL` obbligatoria, `MCP_URL` vuoto = nessun server MCP
+- [x] `MODEL_NAME` vuoto di default (nomi del motore); se impostato rinomina il primo modello e gli altri restano visibili
+- [x] Dipendenze con versioni fissate; test automatici in `tests/` (finto motore, server MCP di prova, 26 test) eseguiti da GitHub Actions
+- [x] Configurazione nginx con il blocco per pubblicare l'interfaccia web
+
 ---
 
 ## Prossimi passi
 
 - [ ] Test con llama.cpp reale e un modello con tool calling (Qwen 3 / Llama 3.1+)
 - [ ] Prima installazione su Proxmox seguendo `docs/PROXMOX.md` e verifica della guida
-- [ ] Test automatici nella repo (finto llama-server + server MCP di prova)
 - [ ] Supporto a più server MCP contemporaneamente
 - [ ] Valutare gli altri endpoint di llama.cpp (`/v1/responses`, `/v1/messages`)

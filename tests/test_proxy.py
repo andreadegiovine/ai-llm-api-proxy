@@ -1,0 +1,197 @@
+"""Test d'integrazione: proxy vero, finto motore d'inferenza, server MCP di prova."""
+
+import gzip
+import sqlite3
+import threading
+import time
+
+import httpx
+
+from conftest import SYSTEM_PROMPT
+
+
+def roles(messages):
+    return [m["role"] + ("+tc" if m.get("tool_calls") else "") for m in messages]
+
+
+def test_tool_e_history(proxy):
+    """Il tool viene eseguito dal proxy e al turno successivo il modello ritrova chiamata e risultato."""
+    h = [{"role": "user", "content": "che meteo fa?"}]
+    out = proxy.chat(h, headers={"X-OpenWebUI-Chat-Id": "chat-1"})
+    assert "21 gradi" in out["content"]
+    h += [{"role": "assistant", "content": out["content"]}, {"role": "user", "content": "grazie"}]
+    proxy.chat(h, headers={"X-OpenWebUI-Chat-Id": "chat-1"})
+    last = proxy.llama_requests()[-1]["messages"]
+    assert last[0]["role"] == "system" and last[0]["content"].startswith(SYSTEM_PROMPT)
+    assert roles(last)[1:] == ["user", "assistant+tc", "tool", "assistant", "user"]
+
+
+def test_non_streaming_stesso_ciclo(proxy):
+    """Le risposte non in streaming passano dallo stesso ciclo: tool eseguito, ragionamento separato."""
+    out = proxy.chat([{"role": "user", "content": "che meteo fa?"}], stream=False)
+    assert out["status"] == 200 and "21 gradi" in out["content"] and out["reasoning"]
+    assert out["raw"]["object"] == "chat.completion" and out["raw"]["usage"]["prompt_tokens"] > 0
+
+
+def test_richieste_di_servizio_open_webui(proxy):
+    """Titolo, tag, suggerimenti: inoltrati senza tool, senza ragionamento, senza conversazioni nel database."""
+    task = "### Task:\nGenerate a concise, 3-5 word title summarizing the chat history.\n<chat_history>...</chat_history>"
+    out = proxy.chat([{"role": "user", "content": task}], stream=False, max_tokens=50)
+    assert out["status"] == 200
+    sent = proxy.llama_requests()[-1]
+    assert "tools" not in sent and sent["chat_template_kwargs"]["enable_thinking"] is False
+    assert sent["messages"] == [{"role": "user", "content": task}]  # niente system prompt del proxy
+    n = sqlite3.connect(proxy.db).execute("SELECT COUNT(*) FROM conversations").fetchone()[0] if proxy.db.exists() else 0
+    assert n == 0
+    assert "richiesta di servizio" in proxy.logs()
+
+
+def test_alias_chat_completions(proxy):
+    """/chat/completions (senza /v1) passa dal proxy, non direttamente al motore."""
+    r = httpx.post(f"{proxy.url}/chat/completions", json={"messages": [{"role": "user", "content": "ciao"}]}, timeout=30)
+    assert r.status_code == 200
+    assert proxy.llama_requests()[-1]["messages"][0]["content"].startswith(SYSTEM_PROMPT)
+
+
+def test_chat_senza_id_non_si_confondono(proxy):
+    """Due chat di un client senza id che iniziano allo stesso modo restano separate (ultima risposta diversa)."""
+    a = proxy.chat([{"role": "user", "content": "ciao"}])["content"]
+    b = proxy.chat([{"role": "user", "content": "ciao"}])["content"]
+    assert a != b
+    proxy.chat([{"role": "user", "content": "ciao"}, {"role": "assistant", "content": b},
+                {"role": "user", "content": "e poi?"}])
+    sent = proxy.llama_requests()[-1]["messages"]
+    replies = [m["content"].strip() for m in sent if m["role"] == "assistant"]
+    assert replies == [b.strip()]
+
+
+def test_ramo_mantiene_id_della_conversazione(proxy):
+    """Rigenera o modifica: il ramo ha un nuovo UUID nel database, ma i tool ricevono l'ID d'origine."""
+    H = {"X-OpenWebUI-Chat-Id": "chat-ramo"}
+    first = proxy.chat([{"role": "user", "content": "uno"}], headers=H)["content"]
+    proxy.chat([{"role": "user", "content": "uno"}, {"role": "assistant", "content": first},
+                {"role": "user", "content": "due"}], headers=H)
+    original = proxy.llama_requests()[-1]["messages"][0]["content"]
+    proxy.chat([{"role": "user", "content": "uno"}, {"role": "assistant", "content": first},
+                {"role": "user", "content": "due, modificato"}], headers=H)  # modifica del messaggio: ramo
+    fork = proxy.llama_requests()[-1]["messages"][0]["content"]
+    assert "ramo di" in proxy.logs()
+    assert original.split("ID della conversazione: ")[1][:36] == fork.split("ID della conversazione: ")[1][:36]
+
+
+def test_timeout_del_tool(proxy_factory, mcp):
+    """Un tool che non risponde entro MCP_TOOL_TIMEOUT viene annullato e il modello lo sa."""
+    proxy = proxy_factory(MCP_TOOL_TIMEOUT=2)
+    out = proxy.chat([{"role": "user", "content": "lavoro lento"}])
+    assert "non ha risposto entro" in out["content"]
+    time.sleep(5)
+    assert "slow_tool completato" not in mcp[1].read_text()  # annullato anche sul server
+
+
+def test_riga_non_valida_dal_motore(proxy):
+    """Una riga non JSON dal motore viene ignorata: la risposta arriva intera, con [DONE]."""
+    out = proxy.chat([{"role": "user", "content": "rigarotta"}])
+    assert "Risposta dopo una riga rotta" in out["content"] and "data: [DONE]" in out["raw"]
+
+
+def test_tool_call_nel_ragionamento(proxy, mcp):
+    """Una chiamata scritta nel ragionamento viene eseguita solo se il tool è in sola lettura."""
+    before = mcp[1].read_text().count("email inviata")
+    proxy.chat([{"role": "user", "content": "ragiona_scrivi"}])
+    assert mcp[1].read_text().count("email inviata") == before
+    out = proxy.chat([{"role": "user", "content": "ragiona_leggi"}])
+    assert "21 gradi" in out["content"]
+
+
+def test_stop_durante_un_tool(proxy, mcp):
+    """Stop (connessione chiusa) durante un tool: tool annullato, turno salvato con l'interruzione."""
+    H = {"X-OpenWebUI-Chat-Id": "chat-stop"}
+    t0 = time.time()
+    with httpx.stream("POST", f"{proxy.url}/v1/chat/completions", headers=H, timeout=30,
+                      json={"stream": True, "sse_ping_interval": 1,
+                            "messages": [{"role": "user", "content": "lavoro lento"}]}) as r:
+        for _ in r.iter_lines():
+            if time.time() - t0 > 3:
+                break
+    time.sleep(7)
+    rows = sqlite3.connect(proxy.db).execute("SELECT role, content FROM messages ORDER BY seq").fetchall()
+    assert [r[0] for r in rows] == ["user", "assistant", "tool", "assistant"]
+    assert "interrotto dall'utente" in rows[2][1] and "interrotta dall'utente" in rows[3][1]
+
+
+def test_stop_senza_streaming(proxy):
+    """Anche una richiesta non in streaming si ferma se il client chiude la connessione."""
+    H = {"X-OpenWebUI-Chat-Id": "chat-stop-2"}
+    try:
+        httpx.post(f"{proxy.url}/v1/chat/completions", headers=H, timeout=3,
+                   json={"messages": [{"role": "user", "content": "lavoro lento"}]})
+    except httpx.TimeoutException:
+        pass
+    time.sleep(4)
+    rows = sqlite3.connect(proxy.db).execute("SELECT role, content FROM messages ORDER BY seq").fetchall()
+    assert rows and "interrott" in rows[-1][1]
+
+
+def test_richieste_contemporanee(proxy):
+    """Due richieste contemporanee sullo stesso turno: entrambe salvate (la seconda come ramo)."""
+    H = {"X-OpenWebUI-Chat-Id": "chat-parallela"}
+    first = proxy.chat([{"role": "user", "content": "inizio"}], headers=H)["content"]
+    h = [{"role": "user", "content": "inizio"}, {"role": "assistant", "content": first}]
+    threads = [threading.Thread(target=proxy.chat, args=(h + [{"role": "user", "content": "che meteo fa?"}],),
+                                kwargs={"headers": H}) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    db = sqlite3.connect(proxy.db)
+    assert db.execute("SELECT COUNT(*) FROM conversations").fetchone()[0] == 2
+    assert "non riuscito" not in proxy.logs()
+
+
+def test_nome_del_modello(proxy_factory):
+    """Senza MODEL_NAME i nomi sono quelli del motore; con MODEL_NAME il primo cambia e gli altri restano."""
+    plain = proxy_factory()
+    assert [m["id"] for m in httpx.get(f"{plain.url}/v1/models").json()["data"]] == ["mock", "altro"]
+    named = proxy_factory(MODEL_NAME="Alexa")
+    assert [m["id"] for m in httpx.get(f"{named.url}/v1/models").json()["data"]] == ["Alexa", "altro"]
+    named.chat([{"role": "user", "content": "ciao"}], model="Alexa")
+    assert named.llama_requests()[-1]["model"] == "mock"
+
+
+def test_interfaccia_web_e_api_key(proxy_factory):
+    """Pagina dell'interfaccia di llama.cpp senza chiave (compressa), API solo con la chiave."""
+    proxy = proxy_factory(PROXY_API_KEYS="chiave")
+    page = httpx.get(f"{proxy.url}/", headers={"Accept-Encoding": "gzip"})
+    assert page.status_code == 200 and "Interfaccia web" in page.text
+    assert httpx.get(f"{proxy.url}/v1/models").status_code == 401
+    assert httpx.get(f"{proxy.url}/v1/models", headers={"Authorization": "Bearer chiave"}).status_code == 200
+    assert gzip  # la pagina arriva compressa e httpx la decomprime
+
+
+def test_ripresa_dello_stream(proxy):
+    """Interfaccia di llama.cpp: lo stream si riprende dal punto in cui il client era arrivato."""
+    H = {"X-Conversation-Id": "conv-1::mock"}
+    first = b""
+    with httpx.stream("POST", f"{proxy.url}/v1/chat/completions", headers=H, timeout=30,
+                      json={"stream": True, "messages": [{"role": "user", "content": "lavoro lento"}]}) as r:
+        t0 = time.time()
+        for piece in r.iter_raw():
+            first += piece
+            if time.time() - t0 > 1:
+                break
+    first = first[:first.rfind(b"\n") + 1]
+    rest = httpx.get(f"{proxy.url}/v1/stream", params={"conv_id": "conv-1::mock", "from": len(first)}, timeout=30)
+    assert (first + rest.content).decode().rstrip().endswith("data: [DONE]")
+    assert "lentamente" in rest.text
+
+
+def test_log_degli_scambi(proxy_factory, tmp_path):
+    """Il log degli scambi (scritto da un thread a parte) contiene i quattro eventi della richiesta."""
+    path = tmp_path / "scambi.jsonl"
+    proxy = proxy_factory(LOG_EXCHANGES="true", EXCHANGE_LOG=str(path))
+    proxy.chat([{"role": "user", "content": "che meteo fa?"}])
+    time.sleep(1)
+    import json
+    events = [json.loads(line)["evento"] for line in path.read_text().splitlines()]
+    assert events[0] == "client_request" and events[-1] == "client_response"
+    assert events.count("llama_request") == 2 and events.count("llama_response") == 2

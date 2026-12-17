@@ -23,6 +23,7 @@ conversazione il modello ritrova l'intero scambio, come se usasse llama.cpp dire
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -74,6 +75,11 @@ def user_chain(keys: list[str]) -> str:
     return hashlib.sha256(json.dumps(keys, ensure_ascii=False).encode()).hexdigest()
 
 
+def normalize(text) -> str:
+    """Testo con gli spazi normalizzati, per confrontare le risposte rimandate dal client con quelle salvate."""
+    return re.sub(r"\s+", " ", text if isinstance(text, str) else "").strip()
+
+
 def _row_to_message(r: sqlite3.Row) -> dict:
     msg = {"role": r["role"], "content": json.loads(r["content"]) if r["content"] is not None else None}
     if r["reasoning_content"]:
@@ -94,8 +100,10 @@ class Session:
                  messages: list[dict] | None = None, mode: str = "senza history", client_chat_id: str | None = None,
                  fork_from: tuple[str, int] | None = None, seed: list[dict] | None = None,
                  seed_chain: str | None = None, user_keys: list[str] | None = None,
-                 started_at: float | None = None):
+                 started_at: float | None = None, root_id: str | None = None):
         self.db, self.conv_id, self.turn, self.mode = db, conv_id, turn, mode
+        # ID stabile per i tool (es. cartella di lavoro): quello della conversazione d'origine, anche nei rami
+        self.root_id = root_id or conv_id
         self.started_at = started_at or time.time()  # data di inizio della conversazione
         self.client_chat_id, self.fork_from = client_chat_id, fork_from
         self.seed, self.seed_chain = seed or [], seed_chain
@@ -225,7 +233,8 @@ class HistoryDB:
                                 (chain, count, cid, turn))
         log.info("database history: aggiornate %d conversazioni al nuovo riconoscimento", len(missing))
 
-    def purge(self, days: int):
+    def purge(self, days: int) -> int:
+        """Elimina le conversazioni non usate da più di `days` giorni e recupera lo spazio (VACUUM)."""
         limit = time.time() - days * 86400
         with self.lock:
             old = [r[0] for r in self.db.execute("SELECT id FROM conversations WHERE updated_at < ?", (limit,))]
@@ -233,8 +242,22 @@ class HistoryDB:
                 self.db.execute("DELETE FROM messages WHERE conversation_id = ?", (cid,))
                 self.db.execute("DELETE FROM turns WHERE conversation_id = ?", (cid,))
                 self.db.execute("DELETE FROM conversations WHERE id = ?", (cid,))
+            if old:
+                self.db.execute("VACUUM")
         if old:
             log.info("database history: eliminate %d conversazioni più vecchie di %d giorni", len(old), days)
+        return len(old)
+
+    def _root(self, cid: str) -> str:
+        """Conversazione d'origine di un ramo (risalendo i parent_id)."""
+        seen = set()
+        while cid and cid not in seen:
+            seen.add(cid)
+            row = self.db.execute("SELECT parent_id FROM conversations WHERE id = ?", (cid,)).fetchone()
+            if not row or not row["parent_id"]:
+                return cid
+            cid = row["parent_id"]
+        return cid
 
     def _find(self, chain: str, client_chat_id: str | None):
         query = ("SELECT t.conversation_id AS cid, t.turn AS turn, c.updated_at AS updated, "
@@ -267,11 +290,15 @@ class HistoryDB:
         return rows[0]
 
     def open(self, user_keys: list[str], prefix_messages: list[dict], user_msg: dict,
-             client_chat_id: str | None) -> Session:
+             client_chat_id: str | None, last_reply: str | None = None) -> Session:
         """Trova (o crea) la conversazione a cui appartiene la richiesta e aggiunge il nuovo messaggio utente.
-        user_keys: i messaggi dell'utente del client, normalizzati, compreso quello nuovo."""
+        user_keys: i messaggi dell'utente del client, normalizzati, compreso quello nuovo.
+        last_reply: l'ultima risposta dell'assistente rimandata dal client, normalizzata. Senza id della chat
+        la conversazione trovata dai soli messaggi dell'utente vale solo se anche questa coincide: due chat che
+        iniziano allo stesso modo (es. "ciao") non si confondono."""
         prefix = user_keys[:-1]
         chain = user_chain(prefix)
+        rows, root = None, None
         with self.lock:
             found = self._find(chain, client_chat_id) if prefix else None
             if not found and prefix and client_chat_id:
@@ -282,14 +309,21 @@ class HistoryDB:
             if found:
                 rows = self.db.execute("SELECT * FROM messages WHERE conversation_id = ? AND turn <= ? ORDER BY seq",
                                        (found["cid"], found["turn"])).fetchall()
+                if not client_chat_id and last_reply and not self._same_reply(rows, last_reply):
+                    log.info("conversazione %s scartata: stessi messaggi dell'utente ma risposta diversa "
+                             "(un'altra chat del client, che non invia l'id della chat)", found["cid"])
+                    found, rows = None, None
+            if found:
+                root = self._root(found["cid"])
         if found and found["turn"] == found["last_turn"]:
             s = Session(self, found["cid"], found["turn"] + 1, rows=rows, mode="ripresa",
-                        client_chat_id=client_chat_id, user_keys=user_keys, started_at=found["started_at"])
+                        client_chat_id=client_chat_id, user_keys=user_keys, started_at=found["started_at"],
+                        root_id=root)
         elif found:  # rigenerazione o modifica: ramo con i messaggi fino a quel punto, su un nuovo UUID
             s = Session(self, str(uuid.uuid4()), found["turn"] + 1, rows=rows,
                         mode=f"ramo di {found['cid']} dal turno {found['turn']}", client_chat_id=client_chat_id,
                         fork_from=(found["cid"], found["turn"]), user_keys=user_keys,
-                        started_at=found["started_at"])  # il ramo mantiene la data di inizio dell'originale
+                        started_at=found["started_at"], root_id=root)  # il ramo mantiene data e ID d'origine
         else:  # nuova conversazione; se il client ha già dei messaggi, sono il punto di partenza
             s = Session(self, str(uuid.uuid4()), 1, mode="nuova" if not prefix else "nuova (da cronologia del client)",
                         client_chat_id=client_chat_id, seed=[dict(m) for m in prefix_messages],
@@ -298,12 +332,33 @@ class HistoryDB:
         log.info("conversazione %s: %s, turno %d", s.conv_id, s.mode, s.turn)
         return s
 
+    @staticmethod
+    def _same_reply(rows, last_reply: str) -> bool:
+        """L'ultima risposta finale salvata coincide con quella rimandata dal client (o ne è l'inizio, se la
+        risposta era stata interrotta)."""
+        saved = next((normalize(_row_to_message(r)["content"]) for r in reversed(rows)
+                      if r["role"] == "assistant" and not r["tool_calls"]), "")
+        if not saved:
+            return True
+        return saved == last_reply or saved.startswith(last_reply) or last_reply.startswith(saved)
+
     def save(self, s: Session):
+        """Salva il turno. I numeri di sequenza dei messaggi nuovi vengono assegnati qui, in base a quelli già
+        nel database: se nel frattempo un'altra richiesta ha salvato lo stesso turno della stessa conversazione
+        (es. Rigenera mentre la risposta era ancora in corso), questo turno diventa un ramo invece di andare perso."""
         now = time.time()
         with self.lock:
             self.db.execute("BEGIN")
             try:
                 exists = self.db.execute("SELECT 1 FROM conversations WHERE id = ?", (s.conv_id,)).fetchone()
+                if exists and not s.fork_from:
+                    last_turn = self.db.execute("SELECT MAX(turn) FROM turns WHERE conversation_id = ?",
+                                                (s.conv_id,)).fetchone()[0]
+                    if last_turn is not None and last_turn >= s.turn:
+                        new_id = str(uuid.uuid4())
+                        log.warning("conversazione %s: il turno %d è già stato salvato da un'altra richiesta; "
+                                    "questo turno diventa il ramo %s", s.conv_id, s.turn, new_id)
+                        s.fork_from, s.conv_id, exists = (s.conv_id, s.turn - 1), new_id, None
                 if not exists:
                     parent, fork_turn = s.fork_from or (None, None)
                     self.db.execute("INSERT INTO conversations (id, client_chat_id, parent_id, forked_at_turn, created_at, "
@@ -326,17 +381,29 @@ class HistoryDB:
                                         (s.conv_id, now, s.seed_chain, len(s.user_keys) - 1))
                 else:
                     self.db.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, s.conv_id))
+                # numeri di sequenza assegnati ora: subito dopo l'ultimo messaggio salvato
+                base = self.db.execute("SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE conversation_id = ?",
+                                       (s.conv_id,)).fetchone()[0]
+                remap = {p["seq"]: base + i for i, p in enumerate(s.pending)}
+                first = min(remap) if remap else None
+
+                def seq_of(old):  # limiti (riassunto, file) che puntano a messaggi di questo turno
+                    if old in remap:
+                        return remap[old]
+                    return base + len(remap) if first is not None and old is not None and old >= first else old
+
                 for p in s.pending:
+                    seq = remap[p["seq"]]
                     if "summary" in p:
                         self.db.execute("INSERT INTO messages (conversation_id, seq, turn, role, content, covers_until, "
                                         "created_at) VALUES (?, ?, ?, 'summary', ?, ?, ?)",
-                                        (s.conv_id, p["seq"], s.turn, p["summary"], p["covers_until"], now))
+                                        (s.conv_id, seq, s.turn, p["summary"], seq_of(p["covers_until"]), now))
                     elif "file_refs" in p:
                         self.db.execute("INSERT INTO messages (conversation_id, seq, turn, role, covers_until, "
                                         "created_at) VALUES (?, ?, ?, 'file_refs', ?, ?)",
-                                        (s.conv_id, p["seq"], s.turn, p["covers_until"], now))
+                                        (s.conv_id, seq, s.turn, seq_of(p["covers_until"]), now))
                     else:
-                        self._insert_message(s.conv_id, p["seq"], s.turn, s.original(p["msg"]), now)
+                        self._insert_message(s.conv_id, seq, s.turn, s.original(p["msg"]), now)
                 self.db.execute("INSERT OR REPLACE INTO turns (conversation_id, turn, visible_hash, created_at, user_chain, "
                                 "user_count) VALUES (?, ?, '', ?, ?, ?)",
                                 (s.conv_id, s.turn, now, user_chain(s.user_keys), len(s.user_keys)))

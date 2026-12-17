@@ -19,15 +19,16 @@ Le sostituzioni modificano solo ciò che va al modello: il contenuto originale v
 
 import json
 import logging
-import os
 import re
 from dataclasses import dataclass, field
 
+import config
+
 log = logging.getLogger("file_refs")
 
-KEEP_LAST = int(os.getenv("FILE_KEEP_LAST", "3"))  # -1 = funzione disattivata
+KEEP_LAST = config.FILE_KEEP_LAST  # -1 = funzione disattivata
 # Risultati dei tool più grandi di così (token, stimati a 3 caratteri) accorciati durante la compattazione
-RESULT_MAX_CHARS = max(int(os.getenv("COMPACT_TOOL_RESULT_TOKENS", "1500")), 0) * 3
+RESULT_MAX_CHARS = config.COMPACT_TOOL_RESULT_TOKENS * 3
 MIN_CHARS = 900  # circa 300 token: i risultati più brevi restano interi
 MEDIA_MESSAGE_PREFIX = "[Messaggio automatico del proxy]"
 

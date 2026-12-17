@@ -1,5 +1,5 @@
-fastapi
-uvicorn
-httpx
-mcp
-python-dotenv
+fastapi==0.168.2
+uvicorn==0.58.0
+httpx==0.29.0
+mcp==2.3.0
+python-dotenv==1.2.4

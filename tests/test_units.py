@@ -1,0 +1,104 @@
+"""Test delle singole parti (senza processi): database history, compattazione, configurazione."""
+
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+os.environ.setdefault("LLAMA_URL", "http://127.0.0.1:9")
+
+from conftest import ROOT  # noqa: E402
+from compact_tool import Compactor, MEDIA_TOKENS  # noqa: E402
+from history import HistoryDB  # noqa: E402
+
+
+def key(m):
+    return m["content"]
+
+
+def test_salvataggio_contemporaneo_diventa_ramo(tmp_path):
+    """Due sessioni aperte sullo stesso turno: la seconda a salvare diventa un ramo, nessuna va persa."""
+    db = HistoryDB(str(tmp_path / "h.db"), 0, key)
+    s = db.open(["ciao"], [], {"role": "user", "content": "ciao"}, "chat")
+    s.add({"role": "assistant", "content": "risposta"})
+    db.save(s)
+    a = db.open(["ciao", "uno"], [{"role": "user", "content": "ciao"}, {"role": "assistant", "content": "risposta"}],
+                {"role": "user", "content": "uno"}, "chat")
+    b = db.open(["ciao", "uno"], [{"role": "user", "content": "ciao"}, {"role": "assistant", "content": "risposta"}],
+                {"role": "user", "content": "uno"}, "chat")
+    a.add({"role": "assistant", "content": "A"})
+    b.add({"role": "assistant", "content": "B"})
+    db.save(a)
+    db.save(b)
+    assert a.conv_id != b.conv_id and b.fork_from == (a.conv_id, a.turn - 1)
+    assert db.db.execute("SELECT COUNT(*) FROM conversations").fetchone()[0] == 2
+    seqs = [r[0] for r in db.db.execute("SELECT seq FROM messages WHERE conversation_id = ? ORDER BY seq", (b.conv_id,))]
+    assert seqs == list(range(len(seqs)))  # numeri assegnati al salvataggio, senza buchi né doppioni
+
+
+def test_ramo_mantiene_id_origine(tmp_path):
+    db = HistoryDB(str(tmp_path / "h.db"), 0, key)
+    s = db.open(["a"], [], {"role": "user", "content": "a"}, "chat")
+    s.add({"role": "assistant", "content": "x"})
+    db.save(s)
+    t = db.open(["a", "b"], [{"role": "user", "content": "a"}], {"role": "user", "content": "b"}, "chat")
+    t.add({"role": "assistant", "content": "y"})
+    db.save(t)
+    fork = db.open(["a", "c"], [{"role": "user", "content": "a"}], {"role": "user", "content": "c"}, "chat")
+    assert fork.conv_id != s.conv_id and fork.root_id == s.conv_id
+
+
+def test_pulizia(tmp_path):
+    db = HistoryDB(str(tmp_path / "h.db"), 0, key)
+    s = db.open(["a"], [], {"role": "user", "content": "a"}, None)
+    db.save(s)
+    db.db.execute("UPDATE conversations SET updated_at = 0")
+    assert db.purge(1) == 1
+    assert db.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+
+
+def test_riassunto_dopo_il_system_prompt():
+    """Il riassunto non tocca il system prompt (che resta in cache): è un messaggio subito dopo."""
+    c = Compactor(None)
+    head = [{"role": "system", "content": "prompt"}]
+    tail = [{"role": "assistant", "content": "ok"}]
+    out = c.build(head, "riassunto", tail)
+    assert out[0] == head[0] and out[1]["role"] == "user" and "riassunto" in out[1]["content"] and out[2] == tail[0]
+
+
+def test_stima_con_immagini():
+    """Nella stima un'immagine in base64 vale MEDIA_TOKENS, non la lunghezza del base64."""
+    image = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 300000}}]}
+    text, media = Compactor._raw_estimate({"messages": [image]})
+    assert media == 1 and text < 200
+    assert MEDIA_TOKENS > 0
+
+
+def test_configurazione_non_valida():
+    """Un valore non valido ferma l'avvio con un messaggio che nomina la variabile."""
+    env = {**os.environ, "LLAMA_URL": "http://x:1", "COMPACT_THRESHOLD": "molto", "MAX_TOOL_ROUNDS": "-3"}
+    r = subprocess.run([sys.executable, "-c", "import config"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert r.returncode != 0 and "COMPACT_THRESHOLD" in r.stderr and "MAX_TOOL_ROUNDS" in r.stderr
+
+
+def test_llama_url_obbligatoria():
+    env = {k: v for k, v in os.environ.items() if k != "LLAMA_URL"}
+    r = subprocess.run([sys.executable, "-c", "import config"], cwd=ROOT, env={**env, "LLAMA_URL": ""},
+                       capture_output=True, text=True)
+    assert r.returncode != 0 and "LLAMA_URL" in r.stderr
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("### Task:\nGenerate a concise title", True),
+    ("Your task is to reflect the speaker's likely facial expression through a fitting emoji.", True),
+    ("Ciao, come stai?", False),
+])
+def test_riconoscimento_richieste_di_servizio(text, expected):
+    import proxy
+    assert proxy.is_service_task({"messages": [{"role": "user", "content": text}]}) is expected
+    # con una conversazione già avviata non è una richiesta di servizio
+    assert proxy.is_service_task({"messages": [{"role": "assistant", "content": "x"},
+                                               {"role": "user", "content": text}]}) is False
+    assert json  # usato dagli altri test

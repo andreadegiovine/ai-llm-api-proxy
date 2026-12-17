@@ -13,15 +13,16 @@ Non vengono salvate nella risposta del modello: il modello non le vede nei turni
 
 import json
 import logging
-import os
 import random
 import time
 from pathlib import Path
 
+import config
+
 log = logging.getLogger("progress")
 
-FIRST_SECONDS = float(os.getenv("PROGRESS_FIRST_SECONDS", "10"))  # 0 = disattivate
-EVERY_SECONDS = float(os.getenv("PROGRESS_EVERY_SECONDS", "20"))
+FIRST_SECONDS = config.PROGRESS_FIRST_SECONDS  # 0 = disattivate
+EVERY_SECONDS = config.PROGRESS_EVERY_SECONDS
 HERE = Path(__file__).resolve().parent
 PHASES = ("attesa", "risultati", "ragionamento", "preparazione", "strumento", "generiche")
 

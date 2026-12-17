@@ -14,8 +14,10 @@ lo chiami (Open WebUI, app, script), il proxy:
   (`SPLIT_THINKING`), il box nativo dei tool di Open WebUI (`CHAT_MARKDOWN`), gli annunci dei tool con
   **frasi naturali** pensate per le conversazioni vocali (`TOOL_ANNOUNCEMENTS`) e le **frasi di
   attesa** (`PROGRESS_PHRASES`);
-- presenta il modello ai client con il nome scelto (`MODEL_NAME`) ed eroga anche
+- può presentare il modello ai client con un nome scelto (`MODEL_NAME`) ed eroga anche
   l'**interfaccia web di llama.cpp**, che così usa tutte le funzioni del proxy;
+- riconosce le **richieste di servizio di Open WebUI** (titolo, tag, domande suggerite...) e le inoltra
+  al motore senza tool, history né ragionamento;
 - **compatta la memoria** quando il prompt si avvicina al contesto massimo, facendo riassumere
   i messaggi più vecchi allo stesso modello (`compact_tool.py`). Espone anche il tool
   `compact_memory`, che il modello può chiamare di sua iniziativa, e `context_status`, che restituisce
@@ -123,12 +125,16 @@ quali sono con `git status`. Per scartarle e tornare alla versione della repo us
 ## Configurazione
 
 Tutta la configurazione è nel file `.env` della cartella del proxy. Ogni variabile è descritta in
-[`.env.example`](.env.example). `.env`, `system_prompt.txt` e `progress_phrases.json` sono esclusi da git,
+[`.env.example`](.env.example). All'avvio ogni valore viene controllato: se uno non è valido (es. un
+numero scritto male) il proxy non parte e il log dice quale variabile correggere. `LLAMA_URL` è
+obbligatoria; `MCP_URL` vuoto significa nessun server MCP. `.env`, `system_prompt.txt` e `progress_phrases.json` sono esclusi da git,
 quindi un `git pull` non sovrascrive la configurazione locale.
 
 | File | Ruolo |
 |---|---|
 | `proxy.py` | proxy, streaming, tool MCP, API key |
+| `config.py` | lettura e controllo della configurazione (variabili da `.env` o dall'ambiente) |
+| `history.py` | database history delle conversazioni |
 | `compact_tool.py` | compattazione della memoria e tool `compact_memory` |
 | `file_refs.py` | file aperti dai tool sostituiti dal loro percorso |
 | `progress.py` | frasi di attesa durante ragionamenti e tool lunghi |
@@ -138,6 +144,7 @@ quindi un `git pull` non sovrascrive la configurazione locale.
 | `system_prompt.example.txt` | modello del system prompt, da copiare in `system_prompt.txt` |
 | `deploy/llm-proxy.service` | servizio systemd |
 | `deploy/nginx-llm-proxy.conf` | configurazione nginx per l'esposizione su internet |
+| `tests/` | test automatici: finto motore d'inferenza, server MCP di prova, test del proxy (vedi [Test](#test)) |
 
 Le variabili impostate da systemd hanno la precedenza su quelle di `.env`: per non doverle
 reinserire dopo ogni aggiornamento, conviene metterle nel servizio (vedi sotto).
@@ -211,10 +218,17 @@ Per questo il proxy salva ogni conversazione nel database `history` (SQLite):
   risposte dell'assistente si prendono sempre dal database, mai dal client: anche se il client le rimanda
   modificate (o senza annunci, box e ragionamenti), il modello ritrova lo scambio originale;
 - se c'è stata una **compattazione**, il riassunto è salvato come messaggio: alla ripresa viene messo
-  in coda al system prompt al posto dei messaggi che riassume, seguito dai messaggi recenti;
+  subito dopo il system prompt al posto dei messaggi che riassume, seguito dai messaggi recenti;
 - **rigenerazione o modifica** di un messaggio nel client: i messaggi fino al punto in cui la
   conversazione diverge vengono copiati su una nuova conversazione (nuovo UUID), e il ramo originale
-  resta intatto;
+  resta intatto. L'**ID della conversazione** scritto nel system prompt per i tool resta però quello della
+  conversazione d'origine: i tool che lo usano (es. la cartella di lavoro del server MCP) ritrovano i
+  file anche dopo un Rigenera;
+- **richieste contemporanee** sulla stessa conversazione (es. Rigenera mentre la risposta è ancora in
+  corso): i numeri dei messaggi vengono assegnati al salvataggio, e se un'altra richiesta ha già salvato
+  lo stesso turno questo diventa un ramo, invece di andare perso;
+- le conversazioni non usate da più di `HISTORY_RETENTION_DAYS` giorni vengono eliminate all'avvio e
+  poi ogni `HISTORY_PURGE_HOURS` ore, recuperando lo spazio del database;
 - se il client si disconnette a metà risposta, viene salvato quanto fatto fino a quel momento, compreso
   il testo già inviato.
 
@@ -222,7 +236,11 @@ Per questo il proxy salva ogni conversazione nel database `history` (SQLite):
 mai e il client li rimanda identici. Il turno N è identificato dalla sequenza dei primi N messaggi
 dell'utente. Se il client invia anche l'id della chat (`HISTORY_CHAT_ID_HEADER`, default
 `X-OpenWebUI-Chat-Id`) la ricerca è limitata a quella chat: è il modo più preciso, e Open WebUI lo invia
-se nella sua configurazione è impostato `ENABLE_FORWARD_USER_INFO_HEADERS=true`. Con l'id della chat,
+se nella sua configurazione è impostato `ENABLE_FORWARD_USER_INFO_HEADERS=true`. L'interfaccia web di
+llama.cpp invia sempre `X-Conversation-Id`, usato allo stesso modo. Con i client che non inviano nessun id
+(es. l'interfaccia di strata, che conserva le chat solo nel browser) una conversazione trovata dai soli
+messaggi dell'utente vale solo se coincide anche l'**ultima risposta** che il client rimanda: due chat che
+iniziano allo stesso modo (es. «ciao») hanno risposte diverse e restano separate. Con l'id della chat,
 se i messaggi utente non coincidono (es. il client ha arricchito un messaggio con documenti o risultati
 di ricerca solo in quella richiesta), il proxy riprende la conversazione della chat con lo stesso numero
 di messaggi utente e lo segnala nel log come `WARNING`. Una chat mai vista dal proxy (es. precedente al
@@ -322,10 +340,12 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
   intero, ripeti la chiamata». Se basta a scendere sotto la soglia non serve nessun riassunto. Senza questo
   passo, nelle sessioni con risultati grandi la compattazione libera poco: i risultati recenti restano
   interi e da riassumere resta quasi nulla.
-- Altrimenti i messaggi recenti restano intatti, quelli vecchi diventano un riassunto aggiunto al system
-  prompt. Le conversazioni molto lunghe vengono riassunte a blocchi.
-- **Traccia in chat.** Dopo una compattazione il motore d'inferenza rilegge tutto il prompt (il riassunto
-  sta in cima): con contesti grandi può richiedere decine di secondi.
+- Altrimenti i messaggi recenti restano intatti, quelli vecchi diventano un riassunto, messo in un
+  messaggio subito dopo il system prompt. Il system prompt resta identico: le definizioni dei tool, che
+  il template del modello mette subito dopo, restano nella cache del motore e non vengono rilette. Le
+  conversazioni molto lunghe vengono riassunte a blocchi.
+- **Traccia in chat.** Dopo una compattazione il motore d'inferenza rilegge il prompt dal riassunto in poi:
+  con contesti grandi può richiedere decine di secondi.
   - `CHAT_MARKDOWN=true` (Open WebUI), tre box di tool eseguiti: «Compattazione della chat» con l'esito
     (token prima e dopo, messaggi riassunti, risultati alleggeriti); «Inizio il caricamento della chat
     compattata» con i token che il motore deve rileggere; quando il motore ha finito (al primo token della
@@ -515,10 +535,11 @@ Ancora qualche secondo...
 
 ## Nome del modello
 
-`MODEL_NAME` (default `Alexa`) sostituisce il nome del modello presentato ai client: in `/v1/models` (e `/models`), nel
-campo `model` delle risposte e nel nome mostrato dall'interfaccia web di llama.cpp (`/props`). Quando
-un client chiede quel nome, il proxy lo traduce nel modello di llama.cpp (il primo di `/v1/models`).
-Vuoto (`MODEL_NAME=`) = il nome di llama.cpp. Vale con le funzioni del proxy attive: l'inoltro puro
+Di default i client vedono i nomi dei modelli del motore d'inferenza. `MODEL_NAME`, se impostata,
+sostituisce il nome del **primo** modello (quello che il proxy usa): in `/v1/models` (e `/models`), nel
+campo `model` delle risposte e nel nome mostrato dall'interfaccia web di llama.cpp (`/props`). Gli altri
+modelli restano visibili con il loro nome. Quando un client chiede il nome scelto, il proxy lo traduce
+nel nome del modello del motore. Vale con le funzioni del proxy attive: l'inoltro puro
 (`ENABLE_PROXY_FEATURES=false`) non modifica nulla.
 
 ## Stato del contesto (tool `context_status`)
@@ -560,6 +581,10 @@ hanno system prompt, tool MCP, history e compattazione, e il ragionamento è mos
 - Funzioni dell'interfaccia che usano endpoint propri di llama.cpp (es. i tool integrati con
   `--tools`) vengono inoltrate così come sono; i tool inviati dall'interfaccia con le richieste di
   chat sono scartati, come per gli altri client: il modello usa i tool MCP del proxy.
+- **Con nginx:** la configurazione della repo (`deploy/nginx-llm-proxy.conf`) pubblica solo `/v1/`, quindi
+  da internet l'interfaccia non si apre. Per pubblicarla usa il blocco alternativo indicato nel file e in
+  [docs/NGINX.md](docs/NGINX.md): il proxy chiede comunque la API key per tutto tranne le pagine
+  dell'interfaccia.
 
 ## Tasto Stop
 
@@ -580,7 +605,32 @@ llama.cpp manda `DELETE /v1/stream`. In entrambi i casi il proxy ferma l'agente:
 
 Con l'interfaccia di llama.cpp una semplice disconnessione (rete, scheda sospesa) non è uno Stop: la
 risposta continua per poter essere ripresa (vedi [Interfaccia web di llama.cpp](#interfaccia-web-di-llamacpp)).
-Le richieste non in streaming non si possono interrompere: arrivano alla fine del ciclo dei tool.
+Le richieste **non in streaming** usano lo stesso ciclo: se il client chiude la connessione si fermano
+allo stesso modo.
+
+## Timeout
+
+- **Tool:** un tool MCP che non risponde entro `MCP_TOOL_TIMEOUT` secondi (default 600; 0 = nessun
+  limite) viene annullato e il modello riceve un errore che lo spiega.
+- **Motore d'inferenza:** se il motore non invia nulla per `LLAMA_READ_TIMEOUT` secondi (default 900) la
+  richiesta viene considerata bloccata e il client riceve un errore.
+- **Connessione al server MCP persa durante un tool:** il proxy si riconnette. Ripete la chiamata solo
+  per i tool in sola lettura (`readOnlyHint`); per gli altri (es. invio di un'email) avvisa il modello
+  che l'operazione potrebbe essere stata eseguita o no, invece di rischiare di eseguirla due volte.
+
+## Richieste di servizio di Open WebUI
+
+Dopo ogni risposta Open WebUI chiede al modello titolo, tag e domande suggerite (e, se attivi,
+query di ricerca, completamento automatico, emoji). Sono richieste con un prompt che inizia con
+`### Task:` (o, per emoji e scelta dei tool, con le frasi fisse di Open WebUI): il proxy le riconosce e
+le inoltra al motore **così come sono**, senza system prompt, tool, history e ragionamento. Senza questo
+riconoscimento finivano nel database come conversazioni nuove, con i tool a disposizione e, con un motore
+a uno slot, ogni richiesta toglieva dalla cache la conversazione vera, che al turno successivo andava
+riletta da capo. Nel log: `richiesta di servizio del client ... inoltrata senza tool né history`.
+
+Con un motore a uno slot anche le richieste di servizio occupano la cache: se non ti servono, si
+disattivano nelle impostazioni di Open WebUI (Pannello di amministrazione → Impostazioni → Interfaccia:
+generazione di titolo, tag e domande suggerite), oppure si affidano a un altro modello.
 
 ## Attivare o disattivare il ragionamento
 
@@ -624,7 +674,8 @@ finisce senza tool call e la risposta si interrompe. Quando un giro finisce senz
 proxy cerca queste chiamate nel ragionamento e nel testo (formato XML dei modelli Qwen e formato
 JSON `<tool_call>{"name": ..., "arguments": ...}</tool_call>`) e le esegue come se fossero arrivate
 correttamente. Vengono considerati solo i tool esistenti, e ogni recupero è segnalato nel log
-come `WARNING`. Queste chiamate vengono anche tolte dalla cronologia, perché il modello non
+come `WARNING`. Le chiamate scritte nel **ragionamento** vengono eseguite solo se il tool è in sola
+lettura: lì il modello può anche solo valutare un'azione (es. un invio) senza volerla eseguire. Queste chiamate vengono anche tolte dalla cronologia, perché il modello non
 le prenda a esempio.
 
 Se nel log compaiono spesso, conviene aggiornare llama.cpp e verificare che `llama-server`
@@ -713,6 +764,17 @@ journalctl -u llm-proxy --since "10 min ago" | grep -E "risposta conclusa|WARNIN
 | `WARNING ... finish_reason=tool_calls ma senza tool call` | il modello ha provato a chiamare un tool, ma la chiamata era malformata o non riconosciuta da llama.cpp |
 | `WARNING ... finish_reason=length` | risposta troncata dal limite di token |
 | `finish_reason=stop` senza avvisi | il modello ha scelto di chiudere il turno |
+
+## Test
+
+I test automatici sono in `tests/`: avviano un finto motore d'inferenza (`tests/mock_llama.py`), un
+server MCP di prova (`tests/mock_mcp.py`) e il proxy vero, e controllano le funzioni principali (tool,
+history, rami, Stop, timeout, ripresa degli stream, richieste di servizio, compattazione,
+configurazione). Su GitHub vengono eseguiti a ogni push (`.github/workflows/tests.yml`). In locale:
+
+```bash
+python3 -m venv venv && venv/bin/pip install -r requirements.txt -r requirements-dev.txt && venv/bin/pytest -q
+```
 
 ## Limiti
 

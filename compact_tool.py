@@ -16,28 +16,28 @@ import contextlib
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 from collections import OrderedDict
 
 import httpx
 
+import config
+
 log = logging.getLogger("compact")
 
-THRESHOLD = float(os.getenv("COMPACT_THRESHOLD", "0.80"))        # compatta oltre l'80% di n_ctx
-TARGET = float(os.getenv("COMPACT_TARGET", "0.50"))              # dopo la compattazione resta sotto il 50%
-SUMMARY_TOKENS = int(os.getenv("COMPACT_SUMMARY_TOKENS", "1024"))  # lunghezza massima del riassunto
-RESERVE_TOKENS = int(os.getenv("COMPACT_RESERVE_TOKENS", "2048"))  # spazio riservato alla risposta
-# Limite ai risultati dei tool: "auto" = lo spazio libero nel contesto (vedi cap_tool_results),
+THRESHOLD = config.COMPACT_THRESHOLD        # compatta oltre questa frazione di n_ctx
+TARGET = config.COMPACT_TARGET              # dopo la compattazione resta sotto questa frazione
+SUMMARY_TOKENS = config.COMPACT_SUMMARY_TOKENS  # lunghezza massima del riassunto
+RESERVE_TOKENS = config.COMPACT_RESERVE_TOKENS  # spazio riservato alla risposta
+# Limite ai risultati dei tool: None ("auto") = lo spazio libero nel contesto (vedi cap_tool_results),
 # un numero = frazione fissa di n_ctx per ogni risultato, 0 = nessun limite
-_ratio = os.getenv("MAX_TOOL_RESULT_RATIO", "auto").strip().lower() or "auto"
-TOOL_RESULT_RATIO = None if _ratio == "auto" else float(_ratio)
+TOOL_RESULT_RATIO = config.MAX_TOOL_RESULT_RATIO
 MEDIA_TOKENS = 1024  # stima dei token di un'immagine o di un audio dei tool
 TRUNCATED_NOTE = ": il risultato supera lo spazio disponibile nel contesto del modello"
-DEFAULT_N_CTX = int(os.getenv("DEFAULT_N_CTX", "8192"))          # usato solo se llama.cpp non risponde
-N_CTX_TTL = int(os.getenv("N_CTX_TTL", "60"))                    # secondi di cache di n_ctx
-CACHE_SIZE = int(os.getenv("COMPACT_CACHE_SIZE", "256"))
+DEFAULT_N_CTX = config.DEFAULT_N_CTX  # usato solo se il motore non comunica n_ctx
+N_CTX_TTL = config.N_CTX_TTL          # secondi di cache di n_ctx
+CACHE_SIZE = config.COMPACT_CACHE_SIZE
 
 TOOL_NAME = "compact_memory"
 TOOL_TITLE = "Compattazione della chat"  # nome mostrato in chat (box del tool)
@@ -95,7 +95,11 @@ Conserva:
 Elimina convenevoli e ripetizioni. Usa elenchi puntati e la lingua della conversazione.
 Rispondi SOLO con il riassunto, senza introduzioni."""
 
-SUMMARY_HEADER = "## Riassunto della conversazione precedente (memoria compattata)"
+SUMMARY_HEADER = ("[Messaggio automatico del proxy] Riassunto della parte precedente della conversazione "
+                  "(memoria compattata): sostituisce i messaggi che non vedi più.")
+# Immagini e audio in base64: nella stima dei token contano MEDIA_TOKENS, non la lunghezza del testo
+_DATA_URL_RE = re.compile(r"data:[\w/+.-]+;base64,[A-Za-z0-9+/=]+")
+_AUDIO_DATA_RE = re.compile(r'"data": "[A-Za-z0-9+/=]{200,}"')
 LABELS = {"user": "UTENTE", "assistant": "ASSISTENTE", "tool": "RISULTATO TOOL", "system": "SISTEMA"}
 
 
@@ -239,11 +243,16 @@ class Compactor:
             except (httpx.HTTPError, ValueError, KeyError):
                 pass
         self.estimating = True
-        return int(self._raw_estimate(payload) * self.estimate_ratio)
+        text, media = self._raw_estimate(payload)
+        return int(text * self.estimate_ratio) + media * MEDIA_TOKENS
 
     @staticmethod
-    def _raw_estimate(payload) -> float:
-        return len(json.dumps(payload, ensure_ascii=False)) / 3
+    def _raw_estimate(payload) -> tuple[float, int]:
+        """Stima grezza: (token del testo a 3 caratteri per token, numero di immagini e audio in base64)."""
+        raw = json.dumps(payload, ensure_ascii=False)
+        raw, images = _DATA_URL_RE.subn("", raw)
+        raw, audios = _AUDIO_DATA_RE.subn('""', raw)
+        return len(raw) / 3, images + audios
 
     def calibrate(self, messages, tools, model, prompt_tokens: int):
         """Corregge la stima dei token con i token reali del prompt riportati dal motore (usage.prompt_tokens),
@@ -251,10 +260,11 @@ class Compactor:
         if self._input_tokens_ok is True or self._tokenize_ok is True or not prompt_tokens:
             return
         payload = {"messages": messages, **({"tools": tools} if tools else {}), **({"model": model} if model else {})}
-        raw = self._raw_estimate(payload)
-        if raw <= 0:
+        raw, media = self._raw_estimate(payload)
+        text_tokens = prompt_tokens - media * MEDIA_TOKENS
+        if raw <= 0 or text_tokens <= 0:
             return
-        ratio = min(max(prompt_tokens / raw, 0.2), 5.0)
+        ratio = min(max(text_tokens / raw, 0.2), 5.0)
         old = self.estimate_ratio
         self.estimate_ratio = ratio if not self._calibrated else 0.7 * old + 0.3 * ratio
         if not self._calibrated or abs(self.estimate_ratio - old) > 0.1 * old:
@@ -388,7 +398,7 @@ class Compactor:
         lines = [
             f"Contesto usato: {used} token su {n_ctx} ({used * 100 / n_ctx:.0f}%), liberi {max(n_ctx - used, 0)} token.",
             f"Compattazione automatica oltre {THRESHOLD * 100:.0f}% ({threshold} token)"
-            + (f": mancano {max(threshold - used, 0)} token." if os.getenv("AUTO_COMPACT", "1") == "1"
+            + (f": mancano {max(threshold - used, 0)} token." if config.AUTO_COMPACT
                else ": disattivata."),
             ("Parte della conversazione è già riassunta (memoria compattata)." if summary
              else "Nessuna parte della conversazione è stata ancora riassunta."),
@@ -413,26 +423,19 @@ class Compactor:
         return (f"Chat compattata (messaggi riassunti: {info['summarized']}"
                 + (f"; {files_text}" if files else "")
                 + f"): contesto da {info['before']} a {info['after']} token su {info['n_ctx']}. "
-                  "Il riassunto è nel messaggio di sistema.")
+                  "Il riassunto è all'inizio della conversazione.")
 
     # ------------------------------------------------------------------ interni
     def build(self, head, summary, tail):
         return self._build(head, summary, tail)
 
     def _build(self, head, summary, tail):
+        """Prompt con l'eventuale riassunto: in un messaggio subito dopo il system prompt, non dentro. Così system
+        prompt e definizioni dei tool (che il template mette subito dopo) restano uguali dopo una compattazione
+        e il motore d'inferenza non li rilegge."""
         if summary is None:
             return head + tail
-        block = f"{SUMMARY_HEADER}\n{summary}"
-        if head:
-            first = {**head[0], "content": f"{msg_text(head[0])}\n\n{block}"}
-            new_head = [first] + head[1:]
-        else:
-            new_head = [{"role": "system", "content": block}]
-        # molti template vogliono che dopo il system arrivi un messaggio user
-        if tail and tail[0].get("role") != "user":
-            tail = [{"role": "user", "content": "(La parte precedente della conversazione è riassunta "
-                                                "nel messaggio di sistema. Continua.)"}] + tail
-        return new_head + tail
+        return head + [{"role": "user", "content": f"{SUMMARY_HEADER}\n\n{summary}"}] + tail
 
     async def _choose_boundary(self, conv, k, budget, model) -> int:
         """Indice b: conv[b:] resta intatto (messaggi recenti), conv[k:b] viene riassunto."""

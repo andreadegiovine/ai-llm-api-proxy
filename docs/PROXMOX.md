@@ -171,6 +171,7 @@ systemctl status llm-proxy --no-pager && journalctl -u llm-proxy -n 50 --no-page
 | `status=203/EXEC` | virtualenv mancante o creato in un'altra cartella | ripeti la creazione del virtualenv (passo 3) |
 | `MCP non raggiungibile ... riprovo tra 5s` | `MCP_URL` o `MCP_TRANSPORT` errati, oppure server MCP spento | controlla `.env`; il proxy si riconnette da solo appena il server risponde |
 | `llama.cpp non raggiungibile` nelle risposte | `LLAMA_URL` errato o firewall | prova `curl http://IP_LLAMA:8080/health` dal container del proxy |
+| `Configurazione non valida` all'avvio | una variabile ha un valore non valido (il messaggio dice quale) | correggi la variabile in `.env` o in `/etc/llm-proxy/llm-proxy.env` |
 
 Dopo aver corretto la causa, se systemd ha smesso di riprovare, azzera il contatore con `systemctl reset-failed llm-proxy`.
 

@@ -485,6 +485,7 @@ class Compactor:
             "temperature": 0.2,
             "stream": False,
             "chat_template_kwargs": {"enable_thinking": False},  # modelli "thinking" (es. Qwen3)
+            "reasoning_effort": "none",  # llama.cpp e strata, con qualunque template
         }
         if model:
             payload["model"] = model

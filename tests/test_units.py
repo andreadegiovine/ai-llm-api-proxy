@@ -102,3 +102,33 @@ def test_riconoscimento_richieste_di_servizio(text, expected):
     assert proxy.is_service_task({"messages": [{"role": "assistant", "content": "x"},
                                                {"role": "user", "content": text}]}) is False
     assert json  # usato dagli altri test
+
+
+@pytest.mark.parametrize("value,expected", [("", False), ("false", False), ("none", False), ("true", True),
+                                            ("auto", None), ("high", "high"), ("XHigh", "xhigh")])
+def test_enable_thinking_valori(value, expected):
+    env = {**os.environ, "LLAMA_URL": "http://x:1", "ENABLE_THINKING": value}
+    r = subprocess.run([sys.executable, "-c", "import config; print(repr(config.ENABLE_THINKING))"], cwd=ROOT,
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == repr(expected)
+
+
+def test_enable_thinking_non_valido():
+    env = {**os.environ, "LLAMA_URL": "http://x:1", "ENABLE_THINKING": "molto alto"}
+    r = subprocess.run([sys.executable, "-c", "import config"], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert r.returncode != 0 and "ENABLE_THINKING" in r.stderr
+
+
+@pytest.mark.parametrize("setting,client,expected", [
+    (False, {}, {"enable_thinking": False, "reasoning_effort": "none"}),
+    ("high", {"reasoning_effort": "low"}, {"enable_thinking": True, "reasoning_effort": "high"}),
+    (True, {"reasoning_effort": "none"}, {"enable_thinking": True, "reasoning_effort": None}),
+    (None, {"reasoning_effort": "low"}, {"enable_thinking": None, "reasoning_effort": "low"}),
+])
+def test_apply_thinking(monkeypatch, setting, client, expected):
+    import proxy
+    monkeypatch.setattr(proxy, "ENABLE_THINKING", setting)
+    body = dict(client)
+    proxy.apply_thinking(body)
+    assert (body.get("chat_template_kwargs") or {}).get("enable_thinking") == expected["enable_thinking"]
+    assert body.get("reasoning_effort") == expected["reasoning_effort"]

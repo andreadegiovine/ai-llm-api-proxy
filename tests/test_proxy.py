@@ -40,6 +40,7 @@ def test_richieste_di_servizio_open_webui(proxy):
     assert out["status"] == 200
     sent = proxy.llama_requests()[-1]
     assert "tools" not in sent and sent["chat_template_kwargs"]["enable_thinking"] is False
+    assert sent["reasoning_effort"] == "none"
     assert sent["messages"] == [{"role": "user", "content": task}]  # niente system prompt del proxy
     n = sqlite3.connect(proxy.db).execute("SELECT COUNT(*) FROM conversations").fetchone()[0] if proxy.db.exists() else 0
     assert n == 0

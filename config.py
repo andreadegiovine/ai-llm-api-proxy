@@ -7,6 +7,7 @@ controllato: se uno non è valido il proxy non parte e il messaggio dice quale v
 """
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -41,14 +42,6 @@ def boolean(name: str, default: bool) -> bool:
         return False
     _errors.append(f"{name}={value!r}: valori ammessi true/false (o 1/0)")
     return default
-
-
-def optional_bool(name: str) -> bool | None:
-    """true/false, oppure None se la variabile è vuota."""
-    value = _raw(name).lower()
-    if not value:
-        return None
-    return boolean(name, False)
 
 
 def integer(name: str, default: int, minimum: int | None = None) -> int:
@@ -118,7 +111,21 @@ ENABLE_PROXY_FEATURES = boolean("ENABLE_PROXY_FEATURES", True)
 SYSTEM_PROMPT_FILE = text("SYSTEM_PROMPT_FILE") or str(APP_DIR / "system_prompt.txt")
 MAX_TOOL_ROUNDS = integer("MAX_TOOL_ROUNDS", 0, minimum=0)      # 0 = nessun limite ai giri di tool
 TOOL_REPEAT_LIMIT = integer("TOOL_REPEAT_LIMIT", 3, minimum=0)  # stessa chiamata e stesso risultato N volte
-ENABLE_THINKING = optional_bool("ENABLE_THINKING")             # None = decidono motore, template o client
+# Ragionamento del modello: False (default), True, un livello di effort (es. "high") o None ("auto": decidono
+# motore, template o client)
+_thinking = _raw("ENABLE_THINKING").lower()
+if not _thinking or _thinking in _FALSE or _thinking == "none":
+    ENABLE_THINKING: bool | str | None = False
+elif _thinking == "auto":
+    ENABLE_THINKING = None
+elif _thinking in _TRUE:
+    ENABLE_THINKING = True
+elif re.fullmatch(r"[a-z][a-z0-9_-]{0,19}", _thinking):
+    ENABLE_THINKING = _thinking  # livello di effort, inviato al motore come reasoning_effort
+else:
+    ENABLE_THINKING = False
+    _errors.append(f"ENABLE_THINKING={_thinking!r}: valori ammessi false, true, auto o un livello di effort "
+                   "(es. low, medium, high)")
 TIMEZONE = text("TIMEZONE", "Europe/Rome")
 # Nome del modello presentato ai client al posto di quello del motore (vuoto = quello del motore)
 MODEL_NAME = text("MODEL_NAME")

@@ -634,17 +634,22 @@ generazione di titolo, tag e domande suggerite), oppure si affidano a un altro m
 
 ## Attivare o disattivare il ragionamento
 
-`ENABLE_THINKING` decide se il modello ragiona (thinking) prima di rispondere:
+`ENABLE_THINKING` decide se e quanto il modello ragiona (thinking) prima di rispondere:
 
 | Valore | Effetto |
 |---|---|
-| vuoto (default) | il proxy non interviene: decidono llama.cpp (`--reasoning`), il template del modello o il client |
-| `false` | ragionamento disattivato in ogni richiesta: risposte più rapide e meno token |
-| `true` | ragionamento attivato in ogni richiesta, per i modelli che di default non ragionano |
+| `false` (default) | ragionamento disattivato in ogni richiesta: risposte più rapide e meno token |
+| `true` | ragionamento attivato in ogni richiesta, con il livello deciso dal motore |
+| `low`, `medium`, `high`, `xhigh`... | ragionamento attivato con quel livello di effort |
+| `auto` | il proxy non interviene: decidono il motore (`--reasoning`), il template del modello o il client |
 
-Con `true` o `false` l'impostazione del proxy prevale su quella inviata dal client. Il proxy invia a
-llama.cpp `chat_template_kwargs.enable_thinking` (letto dai template Qwen e simili) e, per disattivare,
-anche `reasoning_effort: "none"`, che le versioni recenti di llama.cpp applicano con qualunque template.
+Tranne con `auto`, l'impostazione del proxy prevale su quella inviata dal client. Il proxy invia al motore
+`chat_template_kwargs.enable_thinking` (letto dai template Qwen e simili) e `reasoning_effort`: `"none"` per
+disattivare, che le versioni recenti di llama.cpp e strata applicano con qualunque template, oppure il
+livello scelto. I livelli passano così come sono, perché ogni motore ha i suoi: strata li applica ai suoi
+modelli (per alcuni `high` equivale a `xhigh`), llama.cpp li passa al template (es. gpt-oss con `low`,
+`medium`, `high`); i modelli con solo acceso/spento, come Qwen3, li trattano come `true`. Le richieste di
+servizio di Open WebUI e i riassunti della compattazione sono sempre senza ragionamento.
 Su versioni meno recenti, con modelli che non usano `enable_thinking`, la disattivazione potrebbe non
 avere effetto: in quel caso usa `--reasoning off` all'avvio di `llama-server`.
 

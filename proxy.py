@@ -506,17 +506,20 @@ def clean_history(messages: list[dict]) -> list[dict]:
 
 
 def apply_thinking(body: dict):
-    """ENABLE_THINKING=true/false attiva o disattiva il ragionamento del modello, anche se il client chiede
-    altro. enable_thinking è letto dai template Qwen e simili; reasoning_effort "none" è il modo con cui
-    llama.cpp lo disattiva con qualunque template."""
+    """Ragionamento del modello secondo ENABLE_THINKING, anche se il client chiede altro: false lo spegne,
+    true lo accende, un livello (es. "high") lo accende con quell'effort, auto (None) non interviene.
+    enable_thinking è letto dai template Qwen e simili; reasoning_effort è il campo con cui llama.cpp e strata
+    ricevono il livello ("none" = spento con qualunque template)."""
     if ENABLE_THINKING is None:
         return
-    body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": ENABLE_THINKING}
-    if ENABLE_THINKING:
-        if body.get("reasoning_effort") == "none":
-            body.pop("reasoning_effort")
-    else:
+    on = ENABLE_THINKING is not False
+    body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": on}
+    if not on:
         body["reasoning_effort"] = "none"
+    elif isinstance(ENABLE_THINKING, str):
+        body["reasoning_effort"] = ENABLE_THINKING
+    elif body.get("reasoning_effort") == "none":
+        body.pop("reasoning_effort")
 
 
 def prepare_body(raw: dict):
@@ -1244,6 +1247,7 @@ def service_body(raw: dict) -> dict:
     motore a uno slot ogni token in più toglie dalla cache la conversazione vera."""
     body = {k: v for k, v in raw.items() if k not in ("tools", "tool_choice")}
     body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": False}
+    body["reasoning_effort"] = "none"
     return body
 
 

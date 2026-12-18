@@ -415,6 +415,12 @@ _2026-12-17_
 - [x] Dipendenze con versioni fissate; test automatici in `tests/` (finto motore, server MCP di prova, 26 test) eseguiti da GitHub Actions
 - [x] Configurazione nginx con il blocco per pubblicare l'interfaccia web
 
+### M43 · Livelli di ragionamento
+_2026-12-18_
+
+- [x] `ENABLE_THINKING` accetta `false` (nuovo default), `true`, un livello di effort (`low`, `medium`, `high`, `xhigh`...) inviato al motore come `reasoning_effort`, oppure `auto` (il proxy non interviene: il vecchio default «vuoto»)
+- [x] Richieste di servizio di Open WebUI e riassunti della compattazione con `reasoning_effort: "none"`, oltre a `enable_thinking: false`
+
 ---
 
 ## Prossimi passi

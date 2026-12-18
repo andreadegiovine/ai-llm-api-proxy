@@ -1,6 +1,7 @@
 """Test d'integrazione: proxy vero, finto motore d'inferenza, server MCP di prova."""
 
 import gzip
+import json
 import sqlite3
 import threading
 import time
@@ -196,3 +197,35 @@ def test_log_degli_scambi(proxy_factory, tmp_path):
     events = [json.loads(line)["evento"] for line in path.read_text().splitlines()]
     assert events[0] == "client_request" and events[-1] == "client_response"
     assert events.count("llama_request") == 2 and events.count("llama_response") == 2
+
+
+def test_livello_ragionamento_della_chat(proxy):
+    """Il tool cambia il livello di ragionamento della sola chat: vale dal giro successivo e nei turni dopo."""
+    h = [{"role": "user", "content": "ragiona di più effort:high"}]
+    out = proxy.chat(h, headers={"X-OpenWebUI-Chat-Id": "chat-e"})
+    assert "impostato" in out["content"]
+    reqs = proxy.llama_requests()
+    assert reqs[0]["reasoning_effort"] == "none" and reqs[0]["chat_template_kwargs"]["enable_thinking"] is False
+    assert reqs[1]["reasoning_effort"] == "high" and reqs[1]["chat_template_kwargs"]["enable_thinking"] is True
+    h += [{"role": "assistant", "content": out["content"]}, {"role": "user", "content": "grazie"}]
+    proxy.chat(h, headers={"X-OpenWebUI-Chat-Id": "chat-e"})
+    assert proxy.llama_requests()[-1]["reasoning_effort"] == "high"
+    proxy.chat([{"role": "user", "content": "ciao"}], headers={"X-OpenWebUI-Chat-Id": "chat-altra"})
+    assert proxy.llama_requests()[-1]["reasoning_effort"] == "none"  # le altre chat non cambiano
+
+
+def test_livello_ragionamento_rifiutato(proxy):
+    """Un livello che il motore non accetta: richiesta ripetuta con quello di prima, il tool risponde con l'errore."""
+    h = [{"role": "user", "content": "effort:altissimo"}]
+    out = proxy.chat(h, headers={"X-OpenWebUI-Chat-Id": "chat-r"})
+    assert "ERRORE" in out["content"] and "altissimo" in out["content"]
+    assert [b["reasoning_effort"] for b in proxy.llama_requests()] == ["none", "altissimo", "none"]
+    h += [{"role": "assistant", "content": out["content"]}, {"role": "user", "content": "grazie"}]
+    proxy.chat(h, headers={"X-OpenWebUI-Chat-Id": "chat-r"})
+    assert proxy.llama_requests()[-1]["reasoning_effort"] == "none"
+    with sqlite3.connect(proxy.db) as db:
+        assert [r[0] for r in db.execute("SELECT content FROM messages WHERE role = 'effort' ORDER BY seq")] == \
+            ["altissimo", ""]
+        tool = json.loads(db.execute("SELECT content FROM messages WHERE role = 'tool'").fetchone()[0])
+    assert tool == ("ERRORE: il motore d'inferenza non accetta il livello di ragionamento «altissimo» "
+                    "(unknown reasoning effort 'altissimo'). Livello invariato: spento.")

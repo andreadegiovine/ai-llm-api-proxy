@@ -421,6 +421,13 @@ _2026-12-18_
 - [x] `ENABLE_THINKING` accetta `false` (nuovo default), `true`, un livello di effort (`low`, `medium`, `high`, `xhigh`...) inviato al motore come `reasoning_effort`, oppure `auto` (il proxy non interviene: il vecchio default «vuoto»)
 - [x] Richieste di servizio di Open WebUI e riassunti della compattazione con `reasoning_effort: "none"`, oltre a `enable_thinking: false`
 
+### M44 · Livello di ragionamento per singola chat
+_2026-12-18_
+
+- [x] Tool `set_reasoning_effort` («Modifica livello ragionamento»): spento, acceso, un livello di effort qualsiasi o predefinito, per la sola chat in corso (`ENABLE_THINKING_TOOL`, solo con la history)
+- [x] Livello salvato nella history (riga `effort`) con il turno in cui cambia: segue rami e rigenerazioni; vale già dal giro successivo della stessa risposta
+- [x] Livello rifiutato dal motore: richiesta ripetuta con il livello di prima; se va a buon fine il livello è annullato e il tool restituisce l'errore del motore al modello
+
 ---
 
 ## Prossimi passi

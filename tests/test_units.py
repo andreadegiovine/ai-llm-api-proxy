@@ -132,3 +132,41 @@ def test_apply_thinking(monkeypatch, setting, client, expected):
     proxy.apply_thinking(body)
     assert (body.get("chat_template_kwargs") or {}).get("enable_thinking") == expected["enable_thinking"]
     assert body.get("reasoning_effort") == expected["reasoning_effort"]
+
+
+@pytest.mark.parametrize("value,expected", [("off", False), ("None", False), ("on", True), ("auto", None),
+                                            ("max", "max")])
+def test_thinking_setting(value, expected):
+    import config
+    assert config.thinking_setting(value) == expected
+
+
+def test_apply_thinking_riparte_dal_client():
+    """A ogni giro il livello si ricalcola dai campi del client: tornando ad "auto" ritornano quelli."""
+    import proxy
+    client = ({"altro": 1}, "low")
+    body = {}
+    proxy.apply_thinking(body, "high", client)
+    assert body["reasoning_effort"] == "high" and body["chat_template_kwargs"] == {"altro": 1, "enable_thinking": True}
+    proxy.apply_thinking(body, None, client)
+    assert body["reasoning_effort"] == "low" and body["chat_template_kwargs"] == {"altro": 1}
+
+
+def test_livello_della_chat_nella_history(tmp_path):
+    """Il livello scelto per la chat si salva con il turno, vale nei turni dopo e nei rami da quel punto in poi."""
+    db = HistoryDB(str(tmp_path / "h.db"), 0, key)
+    s = db.open(["a"], [], {"role": "user", "content": "a"}, "chat")
+    s.set_effort("high")
+    s.add({"role": "assistant", "content": "A"})
+    db.save(s)
+    first = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "A"}]
+    s2 = db.open(["a", "b"], first, {"role": "user", "content": "b"}, "chat")
+    assert s2.effort == "high" and [m["role"] for m in s2.conv] == ["user", "assistant", "user"]
+    s2.set_effort(False)
+    s2.add({"role": "assistant", "content": "B"})
+    db.save(s2)
+    s3 = db.open(["a", "b", "c"], first + [{"role": "user", "content": "b"}, {"role": "assistant", "content": "B"}],
+                 {"role": "user", "content": "c"}, "chat")
+    assert s3.effort is False
+    fork = db.open(["a", "x"], first, {"role": "user", "content": "x"}, "chat")  # modifica del secondo messaggio
+    assert fork.fork_from and fork.effort == "high"

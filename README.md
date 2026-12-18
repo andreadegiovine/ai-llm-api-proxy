@@ -22,6 +22,8 @@ lo chiami (Open WebUI, app, script), il proxy:
   i messaggi più vecchi allo stesso modello (`compact_tool.py`). Espone anche il tool
   `compact_memory`, che il modello può chiamare di sua iniziativa, e `context_status`, che restituisce
   lo stato attuale del contesto;
+- espone il tool `set_reasoning_effort` («Modifica livello ragionamento»), che cambia il **livello di
+  ragionamento della sola chat in corso**;
 - salva ogni conversazione nel **database history** (messaggi, ragionamenti, tool call e risultati):
   quando il client la riprende, il modello ritrova l'intero scambio, come senza proxy;
 - con `PROXY_API_KEYS` accetta solo client con una **API key** valida.
@@ -652,6 +654,30 @@ modelli (per alcuni `high` equivale a `xhigh`), llama.cpp li passa al template (
 servizio di Open WebUI e i riassunti della compattazione sono sempre senza ragionamento.
 Su versioni meno recenti, con modelli che non usano `enable_thinking`, la disattivazione potrebbe non
 avere effetto: in quel caso usa `--reasoning off` all'avvio di `llama-server`.
+
+### Livello di ragionamento di una chat (tool `set_reasoning_effort`)
+
+Il tool «Modifica livello ragionamento» cambia il livello per la **sola chat in corso**, al posto di
+`ENABLE_THINKING`. Il modello lo usa quando l'utente lo chiede («ragiona di più», «rispondi senza
+ragionare», «imposta l'effort a xhigh»). Il livello può essere:
+
+- `spento` o `acceso` (livello deciso dal motore);
+- un livello di effort qualsiasi (`low`, `high`, `xhigh`, `max`...): il proxy non ha un elenco, perché i
+  motori non pubblicano i livelli accettati dal modello caricato;
+- `predefinito`, che torna a `ENABLE_THINKING`.
+
+Il nuovo livello vale già dal passaggio successivo della stessa risposta e poi per tutta la chat. Viene
+salvato nel database history con il turno in cui è cambiato, quindi segue rami e rigenerazioni:
+rigenerando un messaggio precedente al cambio, quel ramo usa ancora il livello di prima.
+
+**Livello non accettato.** Se il motore risponde con un errore a una richiesta con il livello della chat, il
+proxy la ripete con il livello di prima (o con quello predefinito). Se così va a buon fine, il livello
+viene annullato e il modello riceve dal tool l'errore del motore (es. `unknown reasoning effort`), così
+lo riferisce all'utente; con `TOOL_ANNOUNCEMENTS` compare anche un avviso in chat. Se fallisce anche la
+seconda richiesta, l'errore non dipendeva dal livello: resta il livello scelto e l'errore arriva al client
+come sempre.
+
+Il tool c'è solo con la history attiva (serve a ricordare il livello); `ENABLE_THINKING_TOOL=0` lo toglie.
 
 ## Statistiche (token e velocità)
 

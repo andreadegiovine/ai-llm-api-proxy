@@ -68,6 +68,7 @@ MODEL_NAME = config.MODEL_NAME
 ENABLE_THINKING = config.ENABLE_THINKING
 AUTO_COMPACT, ENABLE_COMPACT_TOOL, ENABLE_CONTEXT_TOOL = (config.AUTO_COMPACT, config.ENABLE_COMPACT_TOOL,
                                                           config.ENABLE_CONTEXT_TOOL)
+ENABLE_THINKING_TOOL = config.ENABLE_THINKING_TOOL
 PROXY_API_KEYS = config.PROXY_API_KEYS
 TIMEZONE = config.TIMEZONE
 ENABLE_PROXY_FEATURES = config.ENABLE_PROXY_FEATURES
@@ -122,7 +123,8 @@ class McpBridge:
         self.titles: dict[str, str] = {}
         # tutti i nomi e i titoli visti: servono a riconoscere le righe "Uso ..." nella cronologia
         self.labels: set[str] = {compact_tool.TOOL_NAME, compact_tool.TOOL_TITLE,
-                                 compact_tool.CONTEXT_TOOL_NAME, compact_tool.CONTEXT_TOOL_TITLE}
+                                 compact_tool.CONTEXT_TOOL_NAME, compact_tool.CONTEXT_TOOL_TITLE,
+                                 THINKING_TOOL_NAME, THINKING_TOOL_TITLE}
         self._ready = asyncio.Event()
         self._reset = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -505,21 +507,152 @@ def clean_history(messages: list[dict]) -> list[dict]:
     return out
 
 
-def apply_thinking(body: dict):
-    """Ragionamento del modello secondo ENABLE_THINKING, anche se il client chiede altro: false lo spegne,
-    true lo accende, un livello (es. "high") lo accende con quell'effort, auto (None) non interviene.
-    enable_thinking è letto dai template Qwen e simili; reasoning_effort è il campo con cui llama.cpp e strata
-    ricevono il livello ("none" = spento con qualunque template)."""
-    if ENABLE_THINKING is None:
+_CONFIGURED = object()
+
+
+def apply_thinking(body: dict, setting=_CONFIGURED, client: tuple | None = None):
+    """Ragionamento del modello secondo `setting` (di default ENABLE_THINKING), anche se il client chiede altro:
+    False lo spegne, True lo accende, un livello (es. "high") lo accende con quell'effort, None ("auto") lascia
+    i campi del client. enable_thinking è letto dai template Qwen e simili; reasoning_effort è il campo con cui
+    llama.cpp e strata ricevono il livello ("none" = spento con qualunque template).
+    client: (chat_template_kwargs, reasoning_effort) inviati dal client, da cui ripartire: a ogni giro il livello
+    può cambiare (tool "Modifica livello ragionamento")."""
+    if setting is _CONFIGURED:
+        setting = ENABLE_THINKING
+    if client is not None:
+        kwargs, effort = client
+        body.pop("chat_template_kwargs", None)
+        body.pop("reasoning_effort", None)
+        if kwargs:
+            body["chat_template_kwargs"] = dict(kwargs)
+        if effort is not None:
+            body["reasoning_effort"] = effort
+    if setting is None:
         return
-    on = ENABLE_THINKING is not False
+    on = setting is not False
     body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": on}
     if not on:
         body["reasoning_effort"] = "none"
-    elif isinstance(ENABLE_THINKING, str):
-        body["reasoning_effort"] = ENABLE_THINKING
+    elif isinstance(setting, str):
+        body["reasoning_effort"] = setting
     elif body.get("reasoning_effort") == "none":
         body.pop("reasoning_effort")
+
+
+def chat_thinking(session: Session) -> bool | str | None:
+    """Livello di ragionamento della chat: quello scelto con il tool, altrimenti ENABLE_THINKING."""
+    return ENABLE_THINKING if session.effort is None else session.effort
+
+
+THINKING_TOOL_NAME = "set_reasoning_effort"
+THINKING_TOOL_TITLE = "Modifica livello ragionamento"
+THINKING_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": THINKING_TOOL_NAME,
+        "description": (
+            "Cambia il livello di ragionamento (reasoning effort) del modello per questa sola chat: vale da subito "
+            "e per i messaggi successivi. Usalo solo quando l'utente lo chiede (es. «ragiona di più», «rispondi "
+            "senza ragionare», «imposta l'effort a high»)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "livello": {
+                    "type": "string",
+                    "description": (
+                        "«spento» per non ragionare, «acceso» per il livello del motore, un livello di effort "
+                        "(es. low, medium, high, xhigh, max: quelli accettati dipendono dal modello) oppure "
+                        "«predefinito» per tornare all'impostazione del proxy."
+                    ),
+                }
+            },
+            "required": ["livello"],
+        },
+    },
+}
+THINKING_RESET_WORDS = ("predefinito", "default", "auto")
+THINKING_WORDS = {"spento": "false", "disattivato": "false", "acceso": "true", "attivo": "true"}
+
+
+def describe_thinking(setting: bool | str | None) -> str:
+    if setting is None:
+        return "deciso dal motore"
+    if setting is False:
+        return "spento"
+    if setting is True:
+        return "acceso (livello del motore)"
+    return f"«{setting}»"
+
+
+def set_chat_thinking(session: Session, args: dict, call_id: str) -> str:
+    """Tool "Modifica livello ragionamento": livello per la sola chat in corso, salvato nella history.
+    Il motore lo verifica alla richiesta successiva: se lo rifiuta, reject_chat_thinking lo annulla."""
+    word = str(args.get("livello") or "").strip().lower()
+    if not word:
+        return "ERRORE: indica il livello (spento, acceso, un livello di effort come high, oppure predefinito)."
+    if word in THINKING_RESET_WORDS:
+        new = None
+    else:
+        try:
+            new = config.thinking_setting(THINKING_WORDS.get(word, word))
+        except ValueError:
+            return (f"ERRORE: «{word}» non è un livello valido: usa una sola parola (es. low, medium, high), "
+                    "spento, acceso o predefinito.")
+    previous = session.effort
+    session.set_effort(new)
+    session.effort_call = (call_id, previous)
+    log.info("conversazione %s: livello di ragionamento %s", session.conv_id,
+             describe_thinking(new) if new is not None else "predefinito")
+    if new is None:
+        return f"Livello di ragionamento della chat riportato al predefinito: {describe_thinking(ENABLE_THINKING)}."
+    return f"Livello di ragionamento della chat impostato: {describe_thinking(new)}. Vale da subito."
+
+
+def engine_error_text(failure: str) -> str:
+    """Messaggio d'errore del motore, senza l'involucro JSON ({"error": {"message": ...}})."""
+    try:
+        data = json.loads(failure)
+        err = data.get("error", data) if isinstance(data, dict) else data
+        failure = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return re.sub(r"\s+", " ", failure).strip()[:300]
+
+
+def thinking_rejection(session: Session, failure: str) -> dict:
+    """Il motore ha rifiutato la richiesta con il livello della chat: si riprova con quello di prima (se cambiato
+    in questa risposta) o con quello predefinito. Se il livello era stato appena scelto con il tool, nella
+    richiesta ripetuta il risultato del tool diventa l'errore del motore, così il modello lo riferisce."""
+    level = session.effort
+    call_id, previous = session.effort_call or (None, None)
+    used = ENABLE_THINKING if previous is None else previous
+    detail = engine_error_text(failure)
+    return {
+        "previous": previous, "setting": used, "call_id": call_id, "level": level, "detail": detail,
+        "tool_text": (f"ERRORE: il motore d'inferenza non accetta il livello di ragionamento "
+                      f"{describe_thinking(level)} ({detail}). Livello invariato: {describe_thinking(used)}."),
+        "notice": (f"Il motore non accetta il livello di ragionamento {describe_thinking(level)}: uso "
+                   f"{describe_thinking(used)}."),
+    }
+
+
+def with_tool_text(messages: list[dict], call_id: str | None, text: str) -> list[dict]:
+    if not call_id:
+        return messages
+    return [{**m, "content": text} if m.get("role") == "tool" and m.get("tool_call_id") == call_id else m
+            for m in messages]
+
+
+def reject_chat_thinking(session: Session, rejection: dict):
+    """La richiesta ripetuta è andata a buon fine: il livello rifiutato viene annullato (anche nella history)."""
+    session.set_effort(rejection["previous"])
+    session.effort_call = None
+    log.warning("conversazione %s: il motore non accetta il livello di ragionamento %s: %s", session.conv_id,
+                describe_thinking(rejection["level"]), rejection["detail"])
+    for m in session.conv:
+        if m.get("role") == "tool" and m.get("tool_call_id") == rejection["call_id"]:
+            m["content"] = rejection["tool_text"]
 
 
 def prepare_body(raw: dict):
@@ -540,6 +673,8 @@ def prepare_body(raw: dict):
         server_tools.append(compact_tool.TOOL_SCHEMA)
     if ENABLE_CONTEXT_TOOL:
         server_tools.append(compact_tool.CONTEXT_TOOL_SCHEMA)
+    if ENABLE_THINKING_TOOL and state.get("history") is not None:  # il livello si ricorda nella history
+        server_tools.append(THINKING_TOOL_SCHEMA)
     if server_tools:
         body["tools"] = server_tools
     return body, stream, include_usage
@@ -808,6 +943,8 @@ async def execute_server_tools(body: dict, session: Session, assistant_msg: dict
             session.apply_compaction(info, working)
             note_reload(session, info)
             results.append(compactor.describe(info))
+        elif name == THINKING_TOOL_NAME:
+            results.append(set_chat_thinking(session, args, c["id"]))
         elif name == compact_tool.CONTEXT_TOOL_NAME:
             log.info("tool %s", name)
             openings, _ = file_refs.find_openings(session.conv, state["mcp"].file_args)
@@ -1023,6 +1160,8 @@ def tool_display_name(name: str) -> str:
         return RELOAD_START_TOOL_TITLE
     if name == compact_tool.CONTEXT_TOOL_NAME:
         return compact_tool.CONTEXT_TOOL_TITLE
+    if name == THINKING_TOOL_NAME:
+        return THINKING_TOOL_TITLE
     return state["mcp"].titles.get(name) or name
 
 
@@ -1274,6 +1413,7 @@ async def chat(req: Request):
         return await forward_chat(service_body(raw), request_id)
     body, stream, include_usage = prepare_body(raw)
     session = await open_session(raw.get("messages") or [], client_chat_id(req))
+    session.client_thinking = (raw.get("chat_template_kwargs"), raw.get("reasoning_effort"))
     if stream:
         source = chat_stream(body, session, include_usage, request_id)
         if key := req.headers.get(STREAM_ID_HEADER):  # stream riprendibile (interfaccia web di llama.cpp)
@@ -1497,6 +1637,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
     body["stream_options"] = {"include_usage": True}
     tools_done, limit_hit = 0, False
     repeats, repeated = RepeatDetector(), None
+    thinking_ok = _CONFIGURED  # livello di ragionamento già accettato dal motore in questa risposta
     announce = announce_tracker()
     progress_timer = progress.Progress(state.get("progress_phrases") or {}
                                        if PROGRESS_PHRASES and interactive else {})
@@ -1537,14 +1678,41 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
         first_content = True
         first_thought = True
         try:
+            apply_thinking(body, chat_thinking(session), session.client_thinking)  # il livello può cambiare
             log_exchange("llama_request", request_id, body)
             t_request = time.monotonic()
-            async with state["http"].stream("POST", "/v1/chat/completions", json=body) as r:
+            async with AsyncExitStack() as responses:
+                r = await responses.enter_async_context(
+                    state["http"].stream("POST", "/v1/chat/completions", json=body))
                 if r.status_code != 200:
                     failure = (await r.aread()).decode(errors="replace")
                     log_exchange("llama_response", request_id, {"status": r.status_code, "errore": failure})
+                    if session.effort is not None and chat_thinking(session) != thinking_ok:
+                        # livello scelto per la chat: si riprova con quello di prima; se così il motore accetta,
+                        # era il livello a non andare bene
+                        rejection = thinking_rejection(session, failure)
+                        retry = dict(body)
+                        apply_thinking(retry, rejection["setting"], session.client_thinking)
+                        if (retry.get("reasoning_effort"), retry.get("chat_template_kwargs")) != (
+                                body.get("reasoning_effort"), body.get("chat_template_kwargs")):
+                            retry["messages"] = with_tool_text(body["messages"], rejection["call_id"],
+                                                               rejection["tool_text"])
+                            log_exchange("llama_request", request_id, retry)
+                            r2 = await responses.enter_async_context(
+                                state["http"].stream("POST", "/v1/chat/completions", json=retry))
+                            if r2.status_code == 200:
+                                reject_chat_thinking(session, rejection)
+                                body.update(retry)
+                                r = r2
+                                if note := status_chunk(rejection["notice"]):
+                                    yield note
+                            else:
+                                log_exchange("llama_response", request_id, {
+                                    "status": r2.status_code, "errore": (await r2.aread()).decode(errors="replace")})
+                if r.status_code != 200:
                     yield error(failure, r.status_code)
                     return
+                thinking_ok = chat_thinking(session)  # livello accettato dal motore
                 async for line in with_ticks(r.aiter_lines(), tick_timeout):
                     if phrase := progress_timer.due(phase):
                         yield progress_chunk(phrase)

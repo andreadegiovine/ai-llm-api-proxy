@@ -11,6 +11,7 @@ import gzip
 import itertools
 import json
 import os
+import re
 import sys
 
 import uvicorn
@@ -22,6 +23,7 @@ STRATA = os.getenv("MOCK_STRATA") == "1"
 COUNT_PATHS = ("/props", "/slots", "/tokenize", "/apply-template", "/v1/chat/completions/input_tokens")
 LOG: list[dict] = []
 COUNTER = itertools.count(1)
+EFFORTS = (None, "none", "low", "medium", "high")  # livelli accettati (gli altri: errore 400, come strata)
 
 app = FastAPI()
 
@@ -117,6 +119,8 @@ def decide(b: dict) -> tuple[str, str, list[tuple[str, dict]], list[str]]:
                        ("invia", ("invia_email", {"testo": "ciao"}))):
         if word in text:
             return "penso", "", [call], []
+    if m := re.search(r"effort:(\w+)", text):
+        return "penso", "", [("set_reasoning_effort", {"livello": m.group(1)})], []
     if "rigarotta" in text:
         return "penso", "Risposta dopo una riga rotta.", [], ["data: {non json"]
     if "ragiona_scrivi" in text:
@@ -131,6 +135,9 @@ def decide(b: dict) -> tuple[str, str, list[tuple[str, dict]], list[str]]:
 async def chat(r: Request):
     b = await r.json()
     LOG.append(b)
+    if b.get("reasoning_effort") not in EFFORTS:
+        return JSONResponse({"error": {"code": 400, "message": f"unknown reasoning effort {b['reasoning_effort']!r}"}},
+                            400)
     reasoning, text, calls, extra_lines = decide(b)
     total = ntok(json.dumps(b["messages"], ensure_ascii=False)) + ntok(json.dumps(b.get("tools", [])))
     if total > NCTX:

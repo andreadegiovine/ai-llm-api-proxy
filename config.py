@@ -113,19 +113,30 @@ MAX_TOOL_ROUNDS = integer("MAX_TOOL_ROUNDS", 0, minimum=0)      # 0 = nessun lim
 TOOL_REPEAT_LIMIT = integer("TOOL_REPEAT_LIMIT", 3, minimum=0)  # stessa chiamata e stesso risultato N volte
 # Ragionamento del modello: False (default), True, un livello di effort (es. "high") o None ("auto": decidono
 # motore, template o client)
-_thinking = _raw("ENABLE_THINKING").lower()
-if not _thinking or _thinking in _FALSE or _thinking == "none":
-    ENABLE_THINKING: bool | str | None = False
-elif _thinking == "auto":
-    ENABLE_THINKING = None
-elif _thinking in _TRUE:
-    ENABLE_THINKING = True
-elif re.fullmatch(r"[a-z][a-z0-9_-]{0,19}", _thinking):
-    ENABLE_THINKING = _thinking  # livello di effort, inviato al motore come reasoning_effort
-else:
+EFFORT_RE = re.compile(r"[a-z][a-z0-9_-]{0,19}")
+
+
+def thinking_setting(value: str) -> bool | str | None:
+    """false/none/off -> False, true/on -> True, auto -> None, altra parola -> livello di effort (stringa).
+    ValueError se il valore non è una parola valida. Usata anche dal tool che cambia il livello di una chat."""
+    value = value.strip().lower()
+    if not value or value in _FALSE or value == "none":
+        return False
+    if value == "auto":
+        return None
+    if value in _TRUE:
+        return True
+    if EFFORT_RE.fullmatch(value):
+        return value
+    raise ValueError(value)
+
+
+try:
+    ENABLE_THINKING: bool | str | None = thinking_setting(_raw("ENABLE_THINKING"))
+except ValueError:
     ENABLE_THINKING = False
-    _errors.append(f"ENABLE_THINKING={_thinking!r}: valori ammessi false, true, auto o un livello di effort "
-                   "(es. low, medium, high)")
+    _errors.append(f"ENABLE_THINKING={_raw('ENABLE_THINKING')!r}: valori ammessi false, true, auto o un livello di "
+                   "effort (es. low, medium, high)")
 TIMEZONE = text("TIMEZONE", "Europe/Rome")
 # Nome del modello presentato ai client al posto di quello del motore (vuoto = quello del motore)
 MODEL_NAME = text("MODEL_NAME")
@@ -165,6 +176,8 @@ ANNOUNCEMENTS_THINKING = boolean("ANNOUNCEMENTS_THINKING", False)
 AUTO_COMPACT = boolean("AUTO_COMPACT", True)
 ENABLE_COMPACT_TOOL = boolean("ENABLE_COMPACT_TOOL", True)
 ENABLE_CONTEXT_TOOL = boolean("ENABLE_CONTEXT_TOOL", True)
+# tool "Modifica livello ragionamento": livello per la sola chat in corso (richiede la history)
+ENABLE_THINKING_TOOL = boolean("ENABLE_THINKING_TOOL", True)
 COMPACT_THRESHOLD = number("COMPACT_THRESHOLD", 0.80, minimum=0.1, maximum=0.99)
 COMPACT_TARGET = number("COMPACT_TARGET", 0.50, minimum=0.05, maximum=0.95)
 COMPACT_SUMMARY_TOKENS = integer("COMPACT_SUMMARY_TOKENS", 1024, minimum=64)

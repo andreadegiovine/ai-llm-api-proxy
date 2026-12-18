@@ -229,3 +229,15 @@ def test_livello_ragionamento_rifiutato(proxy):
         tool = json.loads(db.execute("SELECT content FROM messages WHERE role = 'tool'").fetchone()[0])
     assert tool == ("ERRORE: il motore d'inferenza non accetta il livello di ragionamento «altissimo» "
                     "(unknown reasoning effort 'altissimo'). Livello invariato: spento.")
+
+
+def test_rilettura_del_prompt(proxy_factory):
+    """Box di caricamento anche senza compattazione, quando prompt_progress dice che il motore rilegge molti token;
+    prompt_progress, chiesto dal proxy, arriva al client solo se l'aveva chiesto lui."""
+    p = proxy_factory(CHAT_MARKDOWN="true", RELOAD_NOTICE_TOKENS="100")
+    out = p.chat([{"role": "user", "content": "fai una rilettura"}])
+    assert "Inizio il caricamento della chat" in out["content"] and "Chat caricata: " in out["content"]
+    assert "compattata" not in out["content"] and not any("prompt_progress" in line for line in out["raw"])
+    assert p.llama_requests()[-1]["return_progress"] is True
+    out = p.chat([{"role": "user", "content": "ciao"}], return_progress=True)  # pochi token da leggere
+    assert "caricamento" not in out["content"] and any("prompt_progress" in line for line in out["raw"])

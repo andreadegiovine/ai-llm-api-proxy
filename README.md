@@ -356,6 +356,16 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
     inizia, «Ricarico la chat compattata...» quando finisce e «Chat compattata caricata...» quando il motore
     ha finito di rileggere.
   - Valgono anche quando è il modello a chiamare il tool `compact_memory` («Compattazione della chat»).
+- **Riletture senza compattazione.** Il motore rilegge una parte lunga del prompt anche in altri casi: livello
+  di ragionamento cambiato (con alcuni modelli, es. Qwen4 su strata, il livello è nella prima riga del
+  prompt), cache del motore usata da un'altra chat, motore riavviato. Il proxy chiede sempre al motore
+  l'avanzamento della lettura del prompt (`return_progress`, supportato da llama.cpp e strata) e, quando i
+  token da leggere sono almeno `RELOAD_NOTICE_TOKENS` (default 4096), mostra «Inizio il caricamento della
+  chat» e poi «Chat caricata» (con `CHAT_MARKDOWN=false` e `TOOL_ANNOUNCEMENTS=true`: «Ricarico la
+  chat...» e «Chat caricata...»). Il primo box compare al primo dato di avanzamento, dopo il primo blocco
+  letto. Dopo una compattazione i box restano quelli della chat compattata, con i token letti davvero.
+  `RELOAD_NOTICE_TOKENS=0`: box solo dopo una compattazione. I dati di avanzamento (`prompt_progress`)
+  arrivano al client solo se li ha chiesti lui (es. interfaccia web di llama.cpp).
 - Il prompt cambia solo durante la compattazione: tra una compattazione e l'altra ogni richiesta estende la
   precedente senza modificarla, e il motore d'inferenza rielabora solo i token nuovi.
 - I ragionamenti non entrano nei riassunti: si riassumono solo il testo dei messaggi e le chiamate
@@ -390,7 +400,7 @@ attiva **singolarmente**, con variabili indipendenti:
 | `THINKING` | `true` | il ragionamento del modello arriva al client nel campo standard `reasoning_content`. Con `false` il client non lo riceve, ma il modello ragiona comunque: per disattivare il ragionamento del modello c'è `ENABLE_THINKING` |
 | `SPLIT_THINKING` | `false` | con `THINKING=true`, ogni ragionamento arriva come blocco `<think>...</think>` separato nel testo, nel punto in cui avviene (prima e dopo ogni tool), invece che in `reasoning_content` |
 | `CHAT_MARKDOWN` | `false` | dopo ogni tool il box `<details type="tool_calls">` con argomenti, risultato e immagini restituite: il markdown che sostituisce quello nativo di Open WebUI per le risposte dei tool |
-| `TOOL_ANNOUNCEMENTS` | `false` | prima di usare un tool una frase di inizio uso («Cerco tra i contatti...», vedi [Annunci dei tool](#annunci-dei-tool)), più gli avvisi del proxy («Compatto la chat...», «Ricarico la chat compattata...», «Chat compattata caricata...», ultimo giro senza tool) |
+| `TOOL_ANNOUNCEMENTS` | `false` | prima di usare un tool una frase di inizio uso («Cerco tra i contatti...», vedi [Annunci dei tool](#annunci-dei-tool)), più gli avvisi del proxy («Compatto la chat...», «Ricarico la chat compattata...», «Chat compattata caricata...», «Ricarico la chat...», «Chat caricata...», ultimo giro senza tool) |
 | `PROGRESS_PHRASES` | `false` | le [frasi di attesa](#frasi-di-attesa) durante ragionamenti e tool lunghi |
 
 `<think>` e `<details …>` sono convenzioni di Open WebUI: gli altri client li mostrerebbero grezzi.

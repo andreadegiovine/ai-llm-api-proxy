@@ -125,6 +125,7 @@ class Session:
         self.effort: bool | str | None = None
         self.effort_call: tuple[str, bool | str | None] | None = None  # cambio in questa risposta: (id, prima)
         self.client_thinking: tuple[dict | None, str | None] = (None, None)  # campi inviati dal client
+        self.client_progress = False  # il client ha chiesto prompt_progress (return_progress)
         self.reload_tokens: int | None = None  # dopo una compattazione: token che il motore deve rileggere
         self.conv: list[dict] = []
         self.transient: list[dict] = []  # messaggi solo per il prossimo giro, mai salvati

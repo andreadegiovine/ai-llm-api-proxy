@@ -157,6 +157,10 @@ async def chat(r: Request):
         def c(delta, fin=None, **kw):
             return "data: " + json.dumps({"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "mock",
                                           "choices": [{"index": 0, "delta": delta, "finish_reason": fin}], **kw}) + "\n\n"
+        if b.get("return_progress"):  # come llama.cpp e strata; "rilettura": niente in cache
+            cache = 0 if "rilettura" in last_user_text(b["messages"]) else max(total - 20, 0)
+            yield "data: " + json.dumps({"choices": [], "prompt_progress": {
+                "total": total, "cache": cache, "processed": cache, "time_ms": 0}}) + "\n\n"
         yield c({"role": "assistant", "content": None})
         if reasoning:
             yield c({"reasoning_content": reasoning})

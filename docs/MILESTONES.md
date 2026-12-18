@@ -428,6 +428,13 @@ _2026-12-18_
 - [x] Livello salvato nella history (riga `effort`) con il turno in cui cambia: segue rami e rigenerazioni; vale già dal giro successivo della stessa risposta
 - [x] Livello rifiutato dal motore: richiesta ripetuta con il livello di prima; se va a buon fine il livello è annullato e il tool restituisce l'errore del motore al modello
 
+### M45 · Box di caricamento a ogni rilettura del prompt
+_2026-12-18_
+
+- [x] Il proxy chiede sempre al motore `return_progress`: dal primo `prompt_progress` (llama.cpp e strata) sa quanti token deve leggere
+- [x] «Inizio il caricamento della chat» / «Chat caricata» (o «Ricarico la chat...» / «Chat caricata...») quando i token da leggere sono almeno `RELOAD_NOTICE_TOKENS` (default 4096), anche senza compattazione
+- [x] Dopo una compattazione i box restano quelli della chat compattata, con i token letti davvero; `prompt_progress` inoltrato al client solo se l'ha chiesto
+
 ---
 
 ## Prossimi passi

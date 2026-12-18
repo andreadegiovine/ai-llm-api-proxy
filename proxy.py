@@ -69,6 +69,7 @@ ENABLE_THINKING = config.ENABLE_THINKING
 AUTO_COMPACT, ENABLE_COMPACT_TOOL, ENABLE_CONTEXT_TOOL = (config.AUTO_COMPACT, config.ENABLE_COMPACT_TOOL,
                                                           config.ENABLE_CONTEXT_TOOL)
 ENABLE_THINKING_TOOL = config.ENABLE_THINKING_TOOL
+RELOAD_NOTICE_TOKENS = config.RELOAD_NOTICE_TOKENS
 PROXY_API_KEYS = config.PROXY_API_KEYS
 TIMEZONE = config.TIMEZONE
 ENABLE_PROXY_FEATURES = config.ENABLE_PROXY_FEATURES
@@ -473,7 +474,7 @@ DONE = "data: [DONE]\n\n"
 
 def is_status_line(line: str, phrases: set[str]) -> bool:
     line = line.strip()
-    if line in phrases or line in (COMPACT_START, COMPACT_RELOAD, COMPACT_LOADED):  # annunci (tool, compattazione)
+    if line in phrases or line in (COMPACT_START, COMPACT_RELOAD, COMPACT_LOADED, CHAT_RELOAD, CHAT_LOADED):
         return True
     if any(line in group for group in state.get("progress_phrases", {}).values()):  # frase di attesa
         return True
@@ -661,6 +662,9 @@ def prepare_body(raw: dict):
     include_usage = bool((body.pop("stream_options", None) or {}).get("include_usage"))
 
     apply_thinking(body)
+    # avanzamento della lettura del prompt (prompt_progress di llama.cpp e strata): serve a riconoscere quando
+    # il motore rilegge la chat; al client arriva solo se l'aveva chiesto
+    body["return_progress"] = True
 
     # Con le funzioni attive i tool li gestisce il proxy: quelli inviati dal client (es. i tool integrati di
     # Open WebUI) vengono scartati, insieme a un eventuale tool_choice riferito a uno di essi.
@@ -832,10 +836,16 @@ async def prepare_round(body: dict, session: Session, on_compact=None) -> dict |
 COMPACT_START = "Compatto la chat..."
 COMPACT_RELOAD = "Ricarico la chat compattata..."
 COMPACT_LOADED = "Chat compattata caricata..."
+CHAT_RELOAD = "Ricarico la chat..."
+CHAT_LOADED = "Chat caricata..."
 RELOAD_START_TOOL_NAME = "compact_reload_start"
 RELOAD_START_TOOL_TITLE = "Inizio il caricamento della chat compattata"
 RELOAD_TOOL_NAME = "compact_reload"
 RELOAD_TOOL_TITLE = "Chat compattata caricata"
+CHAT_RELOAD_START_TOOL_NAME = "chat_reload_start"
+CHAT_RELOAD_START_TOOL_TITLE = "Inizio il caricamento della chat"
+CHAT_RELOAD_TOOL_NAME = "chat_reload"
+CHAT_RELOAD_TOOL_TITLE = "Chat caricata"
 
 
 def compaction_changed(info) -> bool:
@@ -857,21 +867,50 @@ def compact_box(info) -> str | None:
     return tool_box(call, Compactor.describe(info))
 
 
-def reload_start_box(tokens: int) -> str:
-    """Finto tool «Inizio il caricamento della chat compattata» (CHAT_MARKDOWN): il motore inizia a rileggere."""
-    call = {"id": f"reload_start_{uuid.uuid4().hex[:12]}",
-            "function": {"name": RELOAD_START_TOOL_NAME, "arguments": "{}"}}
-    what = f"circa {tokens} token" if tokens else "tutto il prompt"
-    return tool_box(call, f"Il motore d'inferenza rilegge la chat compattata: {what}.")
+class Reload:
+    """Il motore rilegge una parte lunga del prompt: dopo una compattazione (annunciata prima della richiesta,
+    con i token stimati) oppure quando prompt_progress dice che i token da leggere superano RELOAD_NOTICE_TOKENS
+    (es. livello di ragionamento cambiato, cache del motore usata da un'altra chat)."""
+
+    def __init__(self, tokens: int, compacted: bool, exact: bool = False):
+        self.tokens, self.compacted, self.exact = tokens, compacted, exact
+
+    def start_box(self) -> str:
+        """Finto tool «Inizio il caricamento della chat (compattata)» (CHAT_MARKDOWN): il motore inizia a leggere."""
+        name = RELOAD_START_TOOL_NAME if self.compacted else CHAT_RELOAD_START_TOOL_NAME
+        call = {"id": f"reload_start_{uuid.uuid4().hex[:12]}", "function": {"name": name, "arguments": "{}"}}
+        what = self._count() if self.tokens else "tutto il prompt"
+        return tool_box(call, f"Il motore d'inferenza rilegge la chat{' compattata' if self.compacted else ''}: "
+                              f"{what}.")
+
+    def box(self, seconds: float) -> str:
+        """Finto tool «Chat (compattata) caricata» (CHAT_MARKDOWN): il motore ha finito di leggere il prompt."""
+        name = RELOAD_TOOL_NAME if self.compacted else CHAT_RELOAD_TOOL_NAME
+        call = {"id": f"reload_{uuid.uuid4().hex[:12]}", "function": {"name": name, "arguments": "{}"}}
+        what = "Chat compattata caricata" if self.compacted else "Chat caricata"
+        if self.tokens:
+            speed = f" ({self.tokens / seconds:.0f} token/s)" if seconds > 0.5 else ""
+            return tool_box(call, f"{what}: {self._count()} riletti in {seconds:.0f} s{speed}.")
+        return tool_box(call, f"{what} in {seconds:.0f} s.")
+
+    def start_line(self) -> str:
+        return COMPACT_RELOAD if self.compacted else CHAT_RELOAD
+
+    def end_line(self) -> str:
+        return COMPACT_LOADED if self.compacted else CHAT_LOADED
+
+    def _count(self) -> str:
+        return f"{self.tokens} token" if self.exact else f"circa {self.tokens} token"
 
 
-def reload_box(tokens: int, seconds: float) -> str:
-    """Finto tool «Chat compattata caricata» (CHAT_MARKDOWN): il motore ha finito di rileggere il prompt."""
-    call = {"id": f"reload_{uuid.uuid4().hex[:12]}", "function": {"name": RELOAD_TOOL_NAME, "arguments": "{}"}}
-    if tokens:
-        speed = f" ({tokens / seconds:.0f} token/s)" if seconds > 0.5 else ""
-        return tool_box(call, f"Chat compattata caricata: circa {tokens} token riletti in {seconds:.0f} s{speed}.")
-    return tool_box(call, f"Chat compattata caricata in {seconds:.0f} s.")
+def tokens_to_read(progress) -> int | None:
+    """Token del prompt che il motore deve ancora elaborare (prompt_progress: total meno la parte in cache)."""
+    if not isinstance(progress, dict):
+        return None
+    try:
+        return max(int(progress["total"]) - int(progress.get("cache") or 0), 0)
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 class ToolRun:
@@ -1158,6 +1197,10 @@ def tool_display_name(name: str) -> str:
         return RELOAD_TOOL_TITLE
     if name == RELOAD_START_TOOL_NAME:
         return RELOAD_START_TOOL_TITLE
+    if name == CHAT_RELOAD_TOOL_NAME:
+        return CHAT_RELOAD_TOOL_TITLE
+    if name == CHAT_RELOAD_START_TOOL_NAME:
+        return CHAT_RELOAD_START_TOOL_TITLE
     if name == compact_tool.CONTEXT_TOOL_NAME:
         return compact_tool.CONTEXT_TOOL_TITLE
     if name == THINKING_TOOL_NAME:
@@ -1414,6 +1457,7 @@ async def chat(req: Request):
     body, stream, include_usage = prepare_body(raw)
     session = await open_session(raw.get("messages") or [], client_chat_id(req))
     session.client_thinking = (raw.get("chat_template_kwargs"), raw.get("reasoning_effort"))
+    session.client_progress = bool(raw.get("return_progress"))
     if stream:
         source = chat_stream(body, session, include_usage, request_id)
         if key := req.headers.get(STREAM_ID_HEADER):  # stream riprendibile (interfaccia web di llama.cpp)
@@ -1630,6 +1674,15 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
             elif ka := keepalive():
                 yield ka
 
+    def reload_start(reload: Reload) -> str:
+        nonlocal need_sep
+        if CHAT_MARKDOWN:
+            out = chunk({"content": close_think() + ("\n\n" if need_sep else "") + reload.start_box() + "\n\n"})
+            need_sep = False
+            progress_timer.visible()
+            return out
+        return status_chunk(reload.start_line())
+
     def error(msg, code=500):
         return sse({"error": {"message": msg, "code": code}}) + DONE
 
@@ -1661,15 +1714,15 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
             yield chunk({"content": ("\n\n" if need_sep else "") + box + "\n\n"})
             need_sep = False
             progress_timer.visible()
-        # dopo una compattazione il motore rilegge il prompt: annuncio subito, box quando ha finito
-        reload, session.reload_tokens = session.reload_tokens, None
-        if reload is not None:
-            if CHAT_MARKDOWN:
-                yield chunk({"content": ("\n\n" if need_sep else "") + reload_start_box(reload) + "\n\n"})
-                need_sep = False
-                progress_timer.visible()
-            elif note := status_chunk(COMPACT_RELOAD):
+        # dopo una compattazione il motore rilegge il prompt: annuncio subito, box quando ha finito; senza
+        # compattazione la rilettura si riconosce dal primo prompt_progress del motore
+        reload = None
+        if session.reload_tokens is not None:
+            reload = Reload(session.reload_tokens, compacted=True)
+            session.reload_tokens = None
+            if note := reload_start(reload):
                 yield note
+        progress_seen = False
         text_parts: list[str] = []
         thought_parts: list[str] = []
         round_prompt_tokens = 0
@@ -1744,16 +1797,28 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
                     extra = {k: v for k, v in data.items() if k not in STANDARD_CHUNK_KEYS}
                     if data.get("timings"):
                         extra["timings"] = stats.timings()
-                    if "prompt_progress" in data and not data.get("choices"):
+                    if "prompt_progress" in data and not progress_seen:
+                        progress_seen = True  # il primo dice quanto c'è da leggere
+                        to_read = tokens_to_read(data["prompt_progress"])
+                        if to_read is not None and reload is not None:
+                            reload.tokens, reload.exact = to_read, True  # dopo una compattazione: il dato vero
+                        elif to_read is not None and 0 < RELOAD_NOTICE_TOKENS <= to_read:
+                            reload = Reload(to_read, compacted=False, exact=True)
+                            log.info("il motore rilegge %d token del prompt", to_read)
+                            if note := reload_start(reload):
+                                yield note
+                    if not session.client_progress:  # chiesto dal proxy, non dal client
+                        extra.pop("prompt_progress", None)
+                    if "prompt_progress" in extra and not data.get("choices"):
                         yield chunk({}, extra=extra)
                     if reload is not None and any(  # primo token: il motore ha finito di rileggere il prompt
                             (c.get("delta") or {}).get(k) for c in data.get("choices") or []
                             for k in ("content", "reasoning_content", "reasoning", "tool_calls")):
                         if CHAT_MARKDOWN:
                             yield chunk({"content": close_think() + ("\n\n" if need_sep else "")
-                                         + reload_box(reload, time.monotonic() - t_request) + "\n\n"})
+                                         + reload.box(time.monotonic() - t_request) + "\n\n"})
                             need_sep = False
-                        elif note := status_chunk(COMPACT_LOADED):
+                        elif note := status_chunk(reload.end_line()):
                             yield note
                         reload = None
                     for ch in data.get("choices") or []:
@@ -1796,7 +1861,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
                             session.draft = "".join(text_parts)  # salvato se il client si disconnette
                         if out:
                             fwd["content"] = out
-                        if fwd or "prompt_progress" in data:
+                        if fwd or "prompt_progress" in extra:
                             yield chunk(fwd, extra=extra)
         except httpx.HTTPError as e:
             yield error(f"llama.cpp non raggiungibile: {e}", 502)

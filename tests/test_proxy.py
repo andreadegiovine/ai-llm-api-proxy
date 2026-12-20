@@ -232,12 +232,27 @@ def test_livello_ragionamento_rifiutato(proxy):
 
 
 def test_rilettura_del_prompt(proxy_factory):
-    """Box di caricamento anche senza compattazione, quando prompt_progress dice che il motore rilegge molti token;
-    prompt_progress, chiesto dal proxy, arriva al client solo se l'aveva chiesto lui."""
+    """Rilettura senza compattazione (prompt_progress con molti token da leggere): riga di stato aggiornata durante
+    il caricamento e un solo box «Chat caricata»; prompt_progress arriva al client solo se l'ha chiesto."""
     p = proxy_factory(CHAT_MARKDOWN="true", RELOAD_NOTICE_TOKENS="100")
     out = p.chat([{"role": "user", "content": "fai una rilettura"}])
-    assert "Inizio il caricamento della chat" in out["content"] and "Chat caricata: " in out["content"]
-    assert "compattata" not in out["content"] and not any("prompt_progress" in line for line in out["raw"])
+    events = [json.loads(line[5:])["event"]["data"] for line in out["raw"] if '"event"' in line]
+    assert events[0]["description"].startswith("Caricamento chat: 0% (") and events[0]["done"] is False
+    assert events[-1] == {"description": "Chat caricata", "done": True}
+    assert out["content"].count("<details") == 1 and 'name="Chat caricata"' in out["content"]
+    assert "token letti in" in out["content"] and "già in cache" in out["content"]
+    assert not any("prompt_progress" in line for line in out["raw"])
     assert p.llama_requests()[-1]["return_progress"] is True
     out = p.chat([{"role": "user", "content": "ciao"}], return_progress=True)  # pochi token da leggere
-    assert "caricamento" not in out["content"] and any("prompt_progress" in line for line in out["raw"])
+    assert "<details" not in out["content"] and not any('"event"' in line for line in out["raw"])
+    assert any("prompt_progress" in line for line in out["raw"])
+
+
+def test_livello_ragionamento_lettura(proxy):
+    """Il tool senza effort descrive il livello attivo e i livelli del template, senza cambiarlo."""
+    out = proxy.chat([{"role": "user", "content": "quale effort usi?"}], headers={"X-OpenWebUI-Chat-Id": "chat-q"})
+    assert "Livello di ragionamento attivo: spento" in out["content"]
+    reqs = proxy.llama_requests()
+    tool = next(m for m in reqs[-1]["messages"] if m["role"] == "tool")["content"]
+    assert "Livelli previsti dal template del modello: none, low, medium, high" in tool
+    assert [b["reasoning_effort"] for b in reqs] == ["none", "none"]

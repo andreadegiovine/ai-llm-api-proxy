@@ -435,6 +435,14 @@ _2026-12-18_
 - [x] «Inizio il caricamento della chat» / «Chat caricata» (o «Ricarico la chat...» / «Chat caricata...») quando i token da leggere sono almeno `RELOAD_NOTICE_TOKENS` (default 4096), anche senza compattazione
 - [x] Dopo una compattazione i box restano quelli della chat compattata, con i token letti davvero; `prompt_progress` inoltrato al client solo se l'ha chiesto
 
+### M46 · Caricamento dal vivo, tool del ragionamento unificato
+_2026-12-20_
+
+- [x] Riga di stato di Open WebUI (evento `status` nel campo `event` dei chunk) aggiornata durante le fasi: «Compattazione della chat…», «Caricamento chat: 22% (45s / 3m 25s)», «Chat compattata» o «Chat caricata»
+- [x] Un solo box a caricamento finito: «Compattazione della chat» con tutte le fasi (compattazione automatica), «Chat compattata» (compattazione chiesta dal modello) o «Chat caricata»; via i box di inizio caricamento
+- [x] `RELOAD_NOTICE_TOKENS` a 10000 di default
+- [x] Tool `reasoning_effort` («Livello ragionamento») al posto di `set_reasoning_effort`: senza `effort` mostra il livello attivo e i livelli del template del modello (`/props`), con `effort` lo cambia
+
 ---
 
 ## Prossimi passi

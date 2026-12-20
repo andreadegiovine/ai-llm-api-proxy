@@ -52,7 +52,8 @@ def reset():
 
 @app.get("/props")
 def props():
-    return {"default_generation_settings": {"n_ctx": NCTX}, "model_alias": "mock"}
+    return {"default_generation_settings": {"n_ctx": NCTX}, "model_alias": "mock",
+            "chat_template": "{%- if reasoning_effort not in ('none', 'low', 'medium', 'high') -%}"}
 
 
 @app.get("/slots")
@@ -120,7 +121,9 @@ def decide(b: dict) -> tuple[str, str, list[tuple[str, dict]], list[str]]:
         if word in text:
             return "penso", "", [call], []
     if m := re.search(r"effort:(\w+)", text):
-        return "penso", "", [("set_reasoning_effort", {"livello": m.group(1)})], []
+        return "penso", "", [("reasoning_effort", {"effort": m.group(1)})], []
+    if "quale effort" in text:
+        return "penso", "", [("reasoning_effort", {})], []
     if "rigarotta" in text:
         return "penso", "Risposta dopo una riga rotta.", [], ["data: {non json"]
     if "ragiona_scrivi" in text:

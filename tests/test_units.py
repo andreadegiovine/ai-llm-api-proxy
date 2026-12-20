@@ -170,3 +170,30 @@ def test_livello_della_chat_nella_history(tmp_path):
     assert s3.effort is False
     fork = db.open(["a", "x"], first, {"role": "user", "content": "x"}, "chat")  # modifica del secondo messaggio
     assert fork.fork_from and fork.effort == "high"
+
+
+def test_livelli_nel_template():
+    import proxy
+    assert proxy.efforts_in_template("{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+                                     "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}") == \
+        (["xhigh", "high", "low", "off"], "high")
+    assert proxy.efforts_in_template("{%- if reasoning_effort is not defined %}{%- set reasoning_effort = 'medium' %}") == \
+        ([], "medium")
+    assert proxy.efforts_in_template("") == ([], None)
+
+
+def test_caricamento_chat():
+    """Riga di stato «Caricamento chat: 22% (45s / 3m 25s)» e dettagli del box di fine caricamento."""
+    import proxy
+    r = proxy.Reload(5000, compacted=True)
+    assert r.label(3) == "Caricamento chat: 0% (3s)"
+    r.update({"total": 42000, "cache": 2000, "processed": 10800})
+    assert r.tokens == 40000 and r.percent() == 22
+    assert r.label(45) == "Caricamento chat: 22% (45s / 3m 25s)"
+    assert r.final_label() == "Chat compattata"
+    assert r.details(130) == ("Caricamento chat: 40.000 token letti in 2m 10s, 308 token/s. Prompt di 42.000 token, "
+                              "2.000 già in cache.")
+    assert proxy.duration(3725) == "1h 2m"
+    assert r.due(100.0) and not r.due(101.0)  # al massimo ogni 2 secondi
+    box = proxy.Reload(5000, compacted=True, compaction={"compacted": True, "summarized": 40, "before": 90000, "after": 5000, "n_ctx": 100000}).box(10)
+    assert 'name="Compattazione della chat"' in box and "circa 5.000 token letti" in box

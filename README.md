@@ -22,7 +22,7 @@ lo chiami (Open WebUI, app, script), il proxy:
   i messaggi più vecchi allo stesso modello (`compact_tool.py`). Espone anche il tool
   `compact_memory`, che il modello può chiamare di sua iniziativa, e `context_status`, che restituisce
   lo stato attuale del contesto;
-- espone il tool `set_reasoning_effort` («Modifica livello ragionamento»), che cambia il **livello di
+- espone il tool `reasoning_effort` («Livello ragionamento»), che mostra o cambia il **livello di
   ragionamento della sola chat in corso**;
 - salva ogni conversazione nel **database history** (messaggi, ragionamenti, tool call e risultati):
   quando il client la riprende, il modello ritrova l'intero scambio, come senza proxy;
@@ -348,24 +348,27 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
   conversazioni molto lunghe vengono riassunte a blocchi.
 - **Traccia in chat.** Dopo una compattazione il motore d'inferenza rilegge il prompt dal riassunto in poi:
   con contesti grandi può richiedere decine di secondi.
-  - `CHAT_MARKDOWN=true` (Open WebUI), tre box di tool eseguiti: «Compattazione della chat» con l'esito
-    (token prima e dopo, messaggi riassunti, risultati alleggeriti); «Inizio il caricamento della chat
-    compattata» con i token che il motore deve rileggere; quando il motore ha finito (al primo token della
-    risposta) «Chat compattata caricata» con token riletti, tempo e velocità (token/s).
-  - `CHAT_MARKDOWN=false` con `TOOL_ANNOUNCEMENTS=true`: «Compatto la chat...» quando la compattazione
-    inizia, «Ricarico la chat compattata...» quando finisce e «Chat compattata caricata...» quando il motore
-    ha finito di rileggere.
-  - Valgono anche quando è il modello a chiamare il tool `compact_memory` («Compattazione della chat»).
+  - **Riga di stato** sopra la risposta (Open WebUI), aggiornata mentre succede: «Compattazione della
+    chat…», poi «Caricamento chat: 22% (45s / 3m 25s)» (percentuale letta, tempo trascorso / tempo totale
+    stimato, aggiornati ogni 2 secondi), infine «Chat compattata». Il proxy la invia nel campo `event` dei
+    chunk, che Open WebUI passa all'interfaccia; gli altri client lo ignorano.
+  - `CHAT_MARKDOWN=true`: a caricamento finito (al primo token della risposta) **un solo box**
+    «Compattazione della chat» con tutte le fasi: esito (token prima e dopo, messaggi riassunti, risultati
+    alleggeriti) e caricamento (token letti e già in cache, tempo, token/s). Un box già scritto nel testo non
+    si può aggiornare: per questo i dettagli arrivano alla fine e l'avanzamento sta nella riga di stato.
+  - `CHAT_MARKDOWN=false` con `TOOL_ANNOUNCEMENTS=true`: anche le righe «Compatto la chat...», «Ricarico
+    la chat compattata...» e «Chat compattata caricata...».
+  - Quando è il modello a chiamare il tool `compact_memory`, il box «Compattazione della chat» è quello del
+    tool; a caricamento finito arriva il box «Chat compattata» con i dettagli del caricamento.
 - **Riletture senza compattazione.** Il motore rilegge una parte lunga del prompt anche in altri casi: livello
   di ragionamento cambiato (con alcuni modelli, es. Qwen4 su strata, il livello è nella prima riga del
   prompt), cache del motore usata da un'altra chat, motore riavviato. Il proxy chiede sempre al motore
   l'avanzamento della lettura del prompt (`return_progress`, supportato da llama.cpp e strata) e, quando i
-  token da leggere sono almeno `RELOAD_NOTICE_TOKENS` (default 4096), mostra «Inizio il caricamento della
-  chat» e poi «Chat caricata» (con `CHAT_MARKDOWN=false` e `TOOL_ANNOUNCEMENTS=true`: «Ricarico la
-  chat...» e «Chat caricata...»). Il primo box compare al primo dato di avanzamento, dopo il primo blocco
-  letto. Dopo una compattazione i box restano quelli della chat compattata, con i token letti davvero.
-  `RELOAD_NOTICE_TOKENS=0`: box solo dopo una compattazione. I dati di avanzamento (`prompt_progress`)
-  arrivano al client solo se li ha chiesti lui (es. interfaccia web di llama.cpp).
+  token da leggere sono almeno `RELOAD_NOTICE_TOKENS` (default 10000), mostra nella riga di stato
+  «Caricamento chat: …%» e poi «Chat caricata», più (con `CHAT_MARKDOWN=true`) un solo box «Chat caricata»
+  con i dettagli. La riga compare al primo dato di avanzamento, dopo il primo blocco letto.
+  `RELOAD_NOTICE_TOKENS=0`: solo dopo una compattazione. I dati di avanzamento (`prompt_progress`) arrivano
+  al client solo se li ha chiesti lui (es. interfaccia web di llama.cpp).
 - Il prompt cambia solo durante la compattazione: tra una compattazione e l'altra ogni richiesta estende la
   precedente senza modificarla, e il motore d'inferenza rielabora solo i token nuovi.
 - I ragionamenti non entrano nei riassunti: si riassumono solo il testo dei messaggi e le chiamate
@@ -665,15 +668,22 @@ servizio di Open WebUI e i riassunti della compattazione sono sempre senza ragio
 Su versioni meno recenti, con modelli che non usano `enable_thinking`, la disattivazione potrebbe non
 avere effetto: in quel caso usa `--reasoning off` all'avvio di `llama-server`.
 
-### Livello di ragionamento di una chat (tool `set_reasoning_effort`)
+### Livello di ragionamento di una chat (tool `reasoning_effort`)
 
-Il tool «Modifica livello ragionamento» cambia il livello per la **sola chat in corso**, al posto di
-`ENABLE_THINKING`. Il modello lo usa quando l'utente lo chiede («ragiona di più», «rispondi senza
-ragionare», «imposta l'effort a xhigh»). Il livello può essere:
+Il tool «Livello ragionamento» ha un parametro facoltativo, `effort`.
+
+- **Senza `effort`** mostra il livello attivo e da dove viene (scelto per la chat, `ENABLE_THINKING` o
+  deciso dal motore) e i livelli previsti dal **template del modello**, letto da `/props` (llama.cpp e
+  strata): es. Qwen4 su strata `xhigh, high, low, off` (predefinito `high`). Il motore può accettare anche
+  altri nomi per gli stessi livelli (strata su Qwen4 tratta `medium` come `high`); se il template non li
+  elenca, il tool lo dice.
+- **Con `effort`** cambia il livello per la **sola chat in corso**, al posto di `ENABLE_THINKING`. Il modello
+  lo fa quando l'utente lo chiede («ragiona di più», «rispondi senza ragionare», «imposta l'effort a
+  xhigh»). Il livello può essere:
 
 - `spento` o `acceso` (livello deciso dal motore);
-- un livello di effort qualsiasi (`low`, `high`, `xhigh`, `max`...): il proxy non ha un elenco, perché i
-  motori non pubblicano i livelli accettati dal modello caricato;
+- un livello di effort qualsiasi (`low`, `high`, `xhigh`, `max`...): il proxy non lo confronta con un elenco,
+  perché i motori non pubblicano i livelli accettati;
 - `predefinito`, che torna a `ENABLE_THINKING`.
 
 Il nuovo livello vale già dal passaggio successivo della stessa risposta e poi per tutta la chat. Viene

@@ -10,7 +10,7 @@ conversazione il modello ritrova l'intero scambio, come se usasse llama.cpp dire
   immagini dei tool) e i riassunti della compattazione (role = "summary", con `covers_until`: riassume i
   messaggi con seq < covers_until) e i limiti delle sostituzioni dei file aperti dai tool (role = "file_refs",
   con `covers_until`: i file aperti nei messaggi con seq < covers_until vanno al modello come percorso).
-  Il livello di ragionamento scelto per la chat (tool "Modifica livello ragionamento") è una riga con
+  Il livello di ragionamento scelto per la chat (tool "Livello ragionamento") è una riga con
   role = "effort": vale l'ultima (content "false", "true", un livello come "high", oppure "" = predefinito).
 - `turns`: per ogni turno, l'impronta della sequenza dei messaggi dell'utente fino a quel turno
   (`user_chain`). La conversazione si riconosce dai messaggi dell'utente, che il proxy non modifica mai e
@@ -127,6 +127,7 @@ class Session:
         self.client_thinking: tuple[dict | None, str | None] = (None, None)  # campi inviati dal client
         self.client_progress = False  # il client ha chiesto prompt_progress (return_progress)
         self.reload_tokens: int | None = None  # dopo una compattazione: token che il motore deve rileggere
+        self.reload_compaction: dict | None = None  # compattazione automatica, nel box di fine caricamento
         self.conv: list[dict] = []
         self.transient: list[dict] = []  # messaggi solo per il prossimo giro, mai salvati
         self.pending: list[dict] = []

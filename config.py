@@ -176,7 +176,7 @@ ANNOUNCEMENTS_THINKING = boolean("ANNOUNCEMENTS_THINKING", False)
 AUTO_COMPACT = boolean("AUTO_COMPACT", True)
 ENABLE_COMPACT_TOOL = boolean("ENABLE_COMPACT_TOOL", True)
 ENABLE_CONTEXT_TOOL = boolean("ENABLE_CONTEXT_TOOL", True)
-# tool "Modifica livello ragionamento": livello per la sola chat in corso (richiede la history)
+# tool "Livello ragionamento": mostra o cambia il livello della sola chat in corso (richiede la history)
 ENABLE_THINKING_TOOL = boolean("ENABLE_THINKING_TOOL", True)
 COMPACT_THRESHOLD = number("COMPACT_THRESHOLD", 0.80, minimum=0.1, maximum=0.99)
 COMPACT_TARGET = number("COMPACT_TARGET", 0.50, minimum=0.05, maximum=0.95)
@@ -188,9 +188,9 @@ MAX_TOOL_RESULT_RATIO = None if _ratio == "auto" else number("MAX_TOOL_RESULT_RA
 DEFAULT_N_CTX = integer("DEFAULT_N_CTX", 8192, minimum=512)
 N_CTX_TTL = integer("N_CTX_TTL", 60, minimum=1)
 COMPACT_CACHE_SIZE = integer("COMPACT_CACHE_SIZE", 256, minimum=1)
-# Box «Inizio il caricamento della chat» / «Chat caricata» quando il motore deve leggere almeno questi token
+# Riga di stato «Caricamento chat: …%» e box «Chat caricata» quando il motore deve leggere almeno questi token
 # del prompt (dato prompt_progress del motore). 0 = solo dopo una compattazione
-RELOAD_NOTICE_TOKENS = integer("RELOAD_NOTICE_TOKENS", 4096, minimum=0)
+RELOAD_NOTICE_TOKENS = integer("RELOAD_NOTICE_TOKENS", 10000, minimum=0)
 
 if COMPACT_TARGET >= COMPACT_THRESHOLD:
     _errors.append(f"COMPACT_TARGET ({COMPACT_TARGET}) deve essere minore di COMPACT_THRESHOLD ({COMPACT_THRESHOLD})")

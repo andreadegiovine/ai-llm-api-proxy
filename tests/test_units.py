@@ -183,15 +183,15 @@ def test_livelli_nel_template():
 
 
 def test_caricamento_chat():
-    """Riga di stato «Caricamento chat: 22% (45s / 3m 25s)» e dettagli del box di fine caricamento."""
+    """Riga di stato «Caricamento della chat: 22% (45s / 3m 25s)» e dettagli del box di fine caricamento."""
     import proxy
     r = proxy.Reload(5000, compacted=True)
-    assert r.label(3) == "Caricamento chat: 0% (3s)"
+    assert r.label(3) == "Caricamento della chat: 0% (3s)"
     r.update({"total": 42000, "cache": 2000, "processed": 10800})
     assert r.tokens == 40000 and r.percent() == 22
-    assert r.label(45) == "Caricamento chat: 22% (45s / 3m 25s)"
-    assert r.final_label() == "Chat compattata"
-    assert r.details(130) == ("Caricamento chat: 40.000 token letti in 2m 10s, 308 token/s. Prompt di 42.000 token, "
+    assert r.label(45) == "Caricamento della chat: 22% (45s / 3m 25s)"
+    assert r.final_label() == "Chat caricata"
+    assert r.details(130) == ("Caricamento della chat: 40.000 token letti in 2m 10s, 308 token/s. Prompt di 42.000 token, "
                               "2.000 già in cache.")
     assert proxy.duration(3725) == "1h 2m"
     assert r.due(100.0) and not r.due(101.0)  # al massimo ogni 2 secondi

@@ -933,10 +933,11 @@ COMPACT_RELOAD = "Ricarico la chat compattata..."
 COMPACT_LOADED = "Chat compattata caricata..."
 CHAT_RELOAD = "Ricarico la chat..."
 CHAT_LOADED = "Chat caricata..."
-RELOAD_TOOL_NAME = "compact_reload"  # finto tool «Chat compattata» (compattazione chiesta dal modello con il tool)
-RELOAD_TOOL_TITLE = "Chat compattata"
-CHAT_RELOAD_TOOL_NAME = "chat_reload"  # finto tool «Chat caricata» (rilettura senza compattazione)
-CHAT_RELOAD_TOOL_TITLE = "Chat caricata"
+CHAT_RELOAD_TOOL_NAME = "chat_reload"  # finto tool «Caricamento della chat» (rilettura senza compattazione automatica)
+CHAT_RELOAD_TOOL_TITLE = "Caricamento della chat"
+COMPACT_STATUS = "Compattazione della chat"  # righe di stato (Open WebUI) delle fasi
+RELOAD_STATUS = "Caricamento della chat"
+LOADED_STATUS = "Chat caricata"
 RELOAD_STATUS_SECONDS = 2  # ogni quanto si aggiorna la riga di stato durante il caricamento
 TOOL_PROGRESS_SECONDS = 1  # ... e durante un tool che invia l'avanzamento
 
@@ -980,9 +981,10 @@ class Reload:
     """Il motore rilegge una parte lunga del prompt: dopo una compattazione (nota prima della richiesta, con i
     token stimati) oppure quando prompt_progress dice che i token da leggere superano RELOAD_NOTICE_TOKENS
     (es. livello di ragionamento cambiato, cache del motore usata da un'altra chat). Durante la lettura la riga
-    di stato di Open WebUI mostra «Caricamento chat: 22% (45s / 3m 25s)»; alla fine un solo box con i dettagli:
-    «Compattazione della chat» (compattazione automatica: tutte le fasi), «Chat compattata» (compattazione
-    chiesta dal modello, il cui box è già stato mostrato) o «Chat caricata»."""
+    di stato di Open WebUI mostra «Caricamento della chat», poi «Caricamento della chat: 22% (45s / 3m 25s)» e
+    infine «Chat caricata»; alla fine un solo box con i dettagli: «Compattazione della chat» (compattazione
+    automatica: tutte le fasi) oppure «Caricamento della chat» (rilettura senza compattazione, o dopo la
+    compattazione chiesta dal modello, il cui box è già stato mostrato)."""
 
     def __init__(self, tokens: int, compacted: bool, exact: bool = False, compaction: dict | None = None):
         self.tokens, self.compacted, self.exact, self.compaction = tokens, compacted, exact, compaction
@@ -1008,8 +1010,8 @@ class Reload:
     def label(self, elapsed: float) -> str:
         pct = self.percent()
         if pct <= 0:
-            return f"Caricamento chat: 0% ({duration(elapsed)})"
-        return f"Caricamento chat: {pct}% ({duration(elapsed)} / {duration(elapsed * 100 / pct)})"
+            return f"{RELOAD_STATUS}: 0% ({duration(elapsed)})"
+        return f"{RELOAD_STATUS}: {pct}% ({duration(elapsed)} / {duration(elapsed * 100 / pct)})"
 
     def due(self, now: float) -> bool:
         """Aggiornamento della riga di stato: al massimo ogni RELOAD_STATUS_SECONDS e solo se la % cambia."""
@@ -1019,7 +1021,7 @@ class Reload:
         return True
 
     def final_label(self) -> str:
-        return "Chat compattata" if self.compacted else "Chat caricata"
+        return LOADED_STATUS
 
     def start_line(self) -> str:
         return COMPACT_RELOAD if self.compacted else CHAT_RELOAD
@@ -1029,10 +1031,10 @@ class Reload:
 
     def details(self, seconds: float) -> str:
         if not self.tokens:
-            return f"Caricamento chat: {duration(seconds)}."
+            return f"{RELOAD_STATUS}: {duration(seconds)}."
         count = thousands(self.tokens) if self.exact else f"circa {thousands(self.tokens)}"
         speed = f", {self.tokens / seconds:.0f} token/s" if seconds > 0.5 else ""
-        text = f"Caricamento chat: {count} token letti in {duration(seconds)}{speed}."
+        text = f"{RELOAD_STATUS}: {count} token letti in {duration(seconds)}{speed}."
         if self.total is not None:
             text += f" Prompt di {thousands(self.total)} token, {thousands(self.cache or 0)} già in cache."
         return text
@@ -1043,8 +1045,7 @@ class Reload:
             call = {"id": f"compact_{uuid.uuid4().hex[:12]}",
                     "function": {"name": compact_tool.TOOL_NAME, "arguments": json.dumps({"automatica": True})}}
             return tool_box(call, Compactor.describe(self.compaction) + "\n" + self.details(seconds))
-        name = RELOAD_TOOL_NAME if self.compacted else CHAT_RELOAD_TOOL_NAME
-        call = {"id": f"reload_{uuid.uuid4().hex[:12]}", "function": {"name": name, "arguments": "{}"}}
+        call = {"id": f"reload_{uuid.uuid4().hex[:12]}", "function": {"name": CHAT_RELOAD_TOOL_NAME, "arguments": "{}"}}
         return tool_box(call, self.details(seconds))
 
 
@@ -1373,8 +1374,6 @@ def log_response_end(rounds: int, tools_done: int, finish: str | None, content: 
 def tool_display_name(name: str) -> str:
     if name == compact_tool.TOOL_NAME:
         return compact_tool.TOOL_TITLE
-    if name == RELOAD_TOOL_NAME:
-        return RELOAD_TOOL_TITLE
     if name == CHAT_RELOAD_TOOL_NAME:
         return CHAT_RELOAD_TOOL_TITLE
     if name == compact_tool.CONTEXT_TOOL_NAME:
@@ -1849,7 +1848,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
                     w.cancel()
             if wake is not None and not announced and wake.is_set():
                 announced = True
-                if note := status_event("Compattazione della chat…"):
+                if note := status_event(COMPACT_STATUS):
                     yield note
                 if not CHAT_MARKDOWN and (note := status_chunk(COMPACT_START)):
                     yield note
@@ -1881,7 +1880,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
         return chunk({}, extra={"event": {"type": "status", "data": {"description": description, "done": done}}})
 
     def reload_start(reload: Reload) -> str:
-        out = status_event(reload.label(0))
+        out = status_event(RELOAD_STATUS)
         reload.shown_at, reload.shown_pct = time.monotonic(), 0
         if not CHAT_MARKDOWN:
             out += status_chunk(reload.start_line())
@@ -1899,7 +1898,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
         return out
 
     def error(msg, code=500):
-        stopped = status_event("Caricamento chat interrotto", done=True) if reload is not None else ""
+        stopped = status_event(f"{RELOAD_STATUS} interrotto", done=True) if reload is not None else ""
         return stopped + sse({"error": {"message": msg, "code": code}}) + DONE
 
     body["stream"] = True
@@ -1933,6 +1932,9 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
         if session.reload_tokens is not None:
             reload = Reload(session.reload_tokens, compacted=True, compaction=session.reload_compaction)
             session.reload_tokens, session.reload_compaction = None, None
+            if reload.compaction is not None and not compact_started.is_set() and (
+                    note := status_event(COMPACT_STATUS)):  # compattazione senza riassunto (file alleggeriti)
+                yield note
             if note := reload_start(reload):
                 yield note
         else:
@@ -1940,8 +1942,8 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
                 yield chunk({"content": ("\n\n" if need_sep else "") + box + "\n\n"})
                 need_sep = False
                 progress_timer.visible()
-            if compact_started.is_set() and (note := status_event("Compattazione della chat", done=True)):
-                yield note
+            if compact_started.is_set() and (note := status_event(f"{COMPACT_STATUS} non riuscita", done=True)):
+                yield note  # riassunto iniziato ma prompt invariato: errore (il box lo spiega)
         progress_seen = False
         text_parts: list[str] = []
         thought_parts: list[str] = []

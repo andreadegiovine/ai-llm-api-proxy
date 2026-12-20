@@ -449,6 +449,14 @@ _2026-12-20_
 - [x] Il proxy passa `progress_callback` a `call_tool`: le notifiche di avanzamento dei tool (`notifications/progress`) vanno nella riga di stato di Open WebUI («Titolo: messaggio · 3/10 (30%)»), al massimo una volta al secondo
 - [x] `MCP_TOOL_TIMEOUT` diventa un limite di inattività: ogni avanzamento azzera il conteggio
 
+### M48 · Fasi di compattazione e caricamento corrette
+_2026-12-20_
+
+- [x] Righe di stato: «Compattazione della chat» → «Caricamento della chat» → «Caricamento della chat: …%» → «Chat caricata»; nelle riletture senza compattazione si parte da «Caricamento della chat»
+- [x] Box finale «Compattazione della chat» (compattazione automatica, con i dettagli del caricamento) oppure «Caricamento della chat»
+- [x] La compattazione si annuncia solo quando il riassunto parte davvero: con il prompt oltre la soglia ma niente da riassumere non compare più «Compattazione della chat» a ogni giro
+- [x] Test d'integrazione della compattazione (finto motore con contesto di 6000 token)
+
 ---
 
 ## Prossimi passi

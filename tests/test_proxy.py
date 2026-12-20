@@ -237,9 +237,9 @@ def test_rilettura_del_prompt(proxy_factory):
     p = proxy_factory(CHAT_MARKDOWN="true", RELOAD_NOTICE_TOKENS="100")
     out = p.chat([{"role": "user", "content": "fai una rilettura"}])
     events = [json.loads(line[5:])["event"]["data"] for line in out["raw"] if '"event"' in line]
-    assert events[0]["description"].startswith("Caricamento chat: 0% (") and events[0]["done"] is False
+    assert events[0] == {"description": "Caricamento della chat", "done": False}
     assert events[-1] == {"description": "Chat caricata", "done": True}
-    assert out["content"].count("<details") == 1 and 'name="Chat caricata"' in out["content"]
+    assert out["content"].count("<details") == 1 and 'name="Caricamento della chat"' in out["content"]
     assert "token letti in" in out["content"] and "già in cache" in out["content"]
     assert not any("prompt_progress" in line for line in out["raw"])
     assert p.llama_requests()[-1]["return_progress"] is True
@@ -272,3 +272,34 @@ def test_timeout_di_inattivita(proxy_factory):
     proxy = proxy_factory(MCP_TOOL_TIMEOUT=2)
     out = proxy.chat([{"role": "user", "content": "avanzamento lungo"}])
     assert "avanzamento completato" in out["content"] and "non ha risposto" not in out["content"]
+
+
+def test_compattazione_fasi_e_box(proxy_factory, small_llama):
+    """Compattazione automatica: righe di stato «Compattazione della chat», «Caricamento della chat», «Chat
+    caricata» e un solo box «Compattazione della chat» con l'esito e i dettagli del caricamento."""
+    p = proxy_factory(LLAMA_URL=small_llama, CHAT_MARKDOWN="true")
+    h = []
+    for i in range(3):
+        h += [{"role": "user", "content": f"domanda {i} " + "parola " * 900},
+              {"role": "assistant", "content": f"risposta {i} " + "testo " * 900}]
+    out = p.chat(h + [{"role": "user", "content": "ciao"}])
+    events = [json.loads(line[5:])["event"]["data"] for line in out["raw"] if '"event"' in line]
+    descriptions = [e["description"] for e in events]
+    assert descriptions[:2] == ["Compattazione della chat", "Caricamento della chat"]
+    assert events[-1] == {"description": "Chat caricata", "done": True}
+    assert not any("non riuscita" in d for d in descriptions)
+    assert out["content"].count("<details") == 1 and 'name="Compattazione della chat"' in out["content"]
+    assert "Chat compattata (messaggi riassunti" in out["content"] and "Caricamento della chat: " in out["content"]
+    # turno successivo sotto la soglia: nessuna riga di stato
+    out = p.chat([{"role": "user", "content": "ciao"}])
+    assert not any('"event"' in line for line in out["raw"])
+
+
+def test_niente_da_compattare_senza_righe_di_stato(proxy_factory, small_llama):
+    """Prompt oltre la soglia ma tutto nel turno in corso: niente da riassumere, quindi nessuna riga
+    «Compattazione della chat» (prima compariva a ogni giro senza che succedesse nulla)."""
+    p = proxy_factory(LLAMA_URL=small_llama, CHAT_MARKDOWN="true")
+    out = p.chat([{"role": "user", "content": "domanda lunga " + "parola " * 1500}])
+    assert "niente da compattare" in p.logs()
+    assert not any("Compattazione" in line for line in out["raw"] if '"event"' in line)
+    assert "<details" not in out["content"]

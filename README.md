@@ -349,9 +349,12 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
 - **Traccia in chat.** Dopo una compattazione il motore d'inferenza rilegge il prompt dal riassunto in poi:
   con contesti grandi può richiedere decine di secondi.
   - **Riga di stato** sopra la risposta (Open WebUI), aggiornata mentre succede: «Compattazione della
-    chat…», poi «Caricamento chat: 22% (45s / 3m 25s)» (percentuale letta, tempo trascorso / tempo totale
-    stimato, aggiornati ogni 2 secondi), infine «Chat compattata». Il proxy la invia nel campo `event` dei
-    chunk, che Open WebUI passa all'interfaccia; gli altri client lo ignorano.
+    chat» (mentre il modello scrive il riassunto), «Caricamento della chat», poi «Caricamento della chat:
+    22% (45s / 3m 25s)» (percentuale letta, tempo trascorso / tempo totale stimato, aggiornati ogni 2 secondi
+    se la percentuale cambia), infine «Chat caricata». Il proxy la invia nel campo `event` dei chunk, che
+    Open WebUI passa all'interfaccia; gli altri client lo ignorano. Open WebUI conserva ogni aggiornamento
+    nella cronologia della riga (espandibile). Se il prompt supera la soglia ma non c'è niente da riassumere
+    (es. il peso è tutto nel messaggio in corso) la compattazione non parte e la riga non compare.
   - `CHAT_MARKDOWN=true`: a caricamento finito (al primo token della risposta) **un solo box**
     «Compattazione della chat» con tutte le fasi: esito (token prima e dopo, messaggi riassunti, risultati
     alleggeriti) e caricamento (token letti e già in cache, tempo, token/s). Un box già scritto nel testo non
@@ -359,14 +362,14 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
   - `CHAT_MARKDOWN=false` con `TOOL_ANNOUNCEMENTS=true`: anche le righe «Compatto la chat...», «Ricarico
     la chat compattata...» e «Chat compattata caricata...».
   - Quando è il modello a chiamare il tool `compact_memory`, il box «Compattazione della chat» è quello del
-    tool; a caricamento finito arriva il box «Chat compattata» con i dettagli del caricamento.
+    tool; a caricamento finito arriva il box «Caricamento della chat» con i dettagli del caricamento.
 - **Riletture senza compattazione.** Il motore rilegge una parte lunga del prompt anche in altri casi: livello
   di ragionamento cambiato (con alcuni modelli, es. Qwen4 su strata, il livello è nella prima riga del
   prompt), cache del motore usata da un'altra chat, motore riavviato. Il proxy chiede sempre al motore
   l'avanzamento della lettura del prompt (`return_progress`, supportato da llama.cpp e strata) e, quando i
   token da leggere sono almeno `RELOAD_NOTICE_TOKENS` (default 10000), mostra nella riga di stato
-  «Caricamento chat: …%» e poi «Chat caricata», più (con `CHAT_MARKDOWN=true`) un solo box «Chat caricata»
-  con i dettagli. La riga compare al primo dato di avanzamento, dopo il primo blocco letto.
+  «Caricamento della chat», «Caricamento della chat: …%» e «Chat caricata», più (con `CHAT_MARKDOWN=true`)
+  un solo box «Caricamento della chat» con i dettagli. La riga compare al primo dato di avanzamento, dopo il primo blocco letto.
   `RELOAD_NOTICE_TOKENS=0`: solo dopo una compattazione. I dati di avanzamento (`prompt_progress`) arrivano
   al client solo se li ha chiesti lui (es. interfaccia web di llama.cpp).
 - Il prompt cambia solo durante la compattazione: tra una compattazione e l'altra ogni richiesta estende la

@@ -350,9 +350,6 @@ class Compactor:
         if not force and before <= limit:
             return working, info
 
-        if on_start:  # la compattazione inizia (es. per annunciarla al client)
-            with contextlib.suppress(Exception):
-                on_start()
         if shrink and (detached := shrink()):
             working = self._build(head, summary, conv[k:])
             hashes = _prefix_hashes(conv)
@@ -370,6 +367,9 @@ class Compactor:
             log.warning("niente da compattare: i messaggi recenti da soli superano il budget (%d token)", before)
             return working, info
 
+        if on_start:  # il riassunto inizia (es. per annunciarlo al client): solo se c'è davvero da compattare
+            with contextlib.suppress(Exception):
+                on_start()
         try:
             t0 = time.time()
             summary = await self._summarize(summary, conv[k:b], n_ctx, model, focus)

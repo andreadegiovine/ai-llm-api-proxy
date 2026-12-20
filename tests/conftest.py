@@ -57,6 +57,18 @@ def llama(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
+def small_llama(tmp_path_factory):
+    """Finto motore con contesto piccolo (6000 token), per far scattare la compattazione: URL base."""
+    port = free_port()
+    proc = start([str(TESTS / "mock_llama.py"), str(port)], env={"MOCK_NCTX": "6000"},
+                 log=tmp_path_factory.mktemp("small_llama") / "llama.log")
+    url = f"http://127.0.0.1:{port}"
+    wait_until(lambda: httpx.get(f"{url}/health").status_code == 200, what="finto motore piccolo")
+    yield url
+    proc.terminate()
+
+
+@pytest.fixture(scope="session")
 def mcp(tmp_path_factory):
     """Server MCP di prova: (URL, file di log dei tool)."""
     port, folder = free_port(), tmp_path_factory.mktemp("mcp")

@@ -188,7 +188,7 @@ MAX_TOOL_RESULT_RATIO = None if _ratio == "auto" else number("MAX_TOOL_RESULT_RA
 DEFAULT_N_CTX = integer("DEFAULT_N_CTX", 8192, minimum=512)
 N_CTX_TTL = integer("N_CTX_TTL", 60, minimum=1)
 COMPACT_CACHE_SIZE = integer("COMPACT_CACHE_SIZE", 256, minimum=1)
-# Riga di stato «Caricamento chat: …%» e box «Chat caricata» quando il motore deve leggere almeno questi token
+# Riga di stato «Caricamento della chat: …%» e box «Caricamento della chat» quando il motore deve leggere almeno questi token
 # del prompt (dato prompt_progress del motore). 0 = solo dopo una compattazione
 RELOAD_NOTICE_TOKENS = integer("RELOAD_NOTICE_TOKENS", 10000, minimum=0)
 

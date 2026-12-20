@@ -191,9 +191,11 @@ class McpBridge:
         except asyncio.TimeoutError:
             return False
 
-    async def call(self, name: str, args: dict, media: "ToolMedia") -> str:
+    async def call(self, name: str, args: dict, media: "ToolMedia", on_progress=None) -> str:
         """Esegue un tool e ne restituisce il risultato come testo, intero. Immagini e audio vengono raccolti
-        in `media` e nel testo restano i riferimenti ([immagine 1], [audio 1]...)."""
+        in `media` e nel testo restano i riferimenti ([immagine 1], [audio 1]...).
+        on_progress(progress, total, message): avanzamento inviato dal tool (notifications/progress di MCP), se
+        il server lo invia. MCP_TOOL_TIMEOUT è un limite di inattività: ogni avanzamento azzera il conteggio."""
         if self.session is not None and name not in self.names:
             return f"ERRORE: il tool '{name}' non esiste. Tool disponibili: {', '.join(sorted(self.names))}"
         # al primo errore si riconnette; ripete la chiamata solo per i tool in sola lettura: un tool che
@@ -203,16 +205,26 @@ class McpBridge:
             if not await self._wait_ready():
                 return "ERRORE: server MCP non disponibile."
             session = self.session
+            activity = [time.monotonic()]  # ultimo segno di vita del tool (inizio o avanzamento)
+
+            async def tool_progress(value, total=None, message=None):
+                activity[0] = time.monotonic()
+                if on_progress is not None:
+                    try:
+                        on_progress(value, total, message)
+                    except Exception:  # noqa: BLE001  l'avanzamento non deve mai far fallire il tool
+                        log.debug("avanzamento del tool %s non mostrato", name, exc_info=True)
+
             try:
-                if MCP_TOOL_TIMEOUT > 0:
-                    res = await asyncio.wait_for(session.call_tool(name, args), MCP_TOOL_TIMEOUT)
-                else:
-                    res = await session.call_tool(name, args)
+                call = session.call_tool(name, args, progress_callback=tool_progress)
+                res = await (idle_timeout(call, MCP_TOOL_TIMEOUT, activity) if MCP_TOOL_TIMEOUT > 0 else call)
                 break
             except asyncio.TimeoutError:  # la chiamata viene annullata: il server riceve notifications/cancelled
-                log.warning("tool %s annullato: nessun risultato dopo %.0f s (MCP_TOOL_TIMEOUT)", name, MCP_TOOL_TIMEOUT)
-                return (f"ERRORE: lo strumento {name} non ha risposto entro {MCP_TOOL_TIMEOUT:.0f} secondi ed è stato "
-                        "annullato: l'operazione potrebbe essere stata eseguita in tutto o in parte.")
+                log.warning("tool %s annullato: nessun segno di attività per %.0f s (MCP_TOOL_TIMEOUT)", name,
+                            MCP_TOOL_TIMEOUT)
+                return (f"ERRORE: lo strumento {name} non ha risposto entro {MCP_TOOL_TIMEOUT:.0f} secondi (né con il "
+                        "risultato né con un aggiornamento) ed è stato annullato: l'operazione potrebbe essere stata "
+                        "eseguita in tutto o in parte.")
             except Exception as e:  # noqa: BLE001
                 if self.session is session:
                     self.session = None
@@ -234,6 +246,26 @@ class McpBridge:
             parts.append(json.dumps(structured, ensure_ascii=False))
         is_error = getattr(res, "is_error", None) or getattr(res, "isError", False)
         return ("ERRORE: " if is_error else "") + ("\n".join(parts) or "(nessun output)")
+
+
+async def idle_timeout(coro, limit: float, activity: list[float]):
+    """Come asyncio.wait_for, ma il limite vale dall'ultima attività (activity[0], aggiornato dall'avanzamento
+    del tool) invece che dall'inizio. Allo scadere, o se chi aspetta viene annullato (Stop), la chiamata viene
+    annullata."""
+    task = asyncio.ensure_future(coro)
+    try:
+        while True:
+            remaining = limit - (time.monotonic() - activity[0])
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if done:
+                return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
 
 
 def is_read_only(t) -> bool:
@@ -906,6 +938,7 @@ RELOAD_TOOL_TITLE = "Chat compattata"
 CHAT_RELOAD_TOOL_NAME = "chat_reload"  # finto tool «Chat caricata» (rilettura senza compattazione)
 CHAT_RELOAD_TOOL_TITLE = "Chat caricata"
 RELOAD_STATUS_SECONDS = 2  # ogni quanto si aggiorna la riga di stato durante il caricamento
+TOOL_PROGRESS_SECONDS = 1  # ... e durante un tool che invia l'avanzamento
 
 
 def compaction_changed(info) -> bool:
@@ -1031,6 +1064,41 @@ class ToolRun:
     def __init__(self):
         self.results: list[str] = []  # risultati dei tool già conclusi, nell'ordine delle chiamate
         self.recorded = False          # chiamate e risultati già aggiunti alla sessione (Stop)
+        self.progress: dict | None = None  # ultimo avanzamento inviato da un tool (notifications/progress)
+        self.changed = asyncio.Event()     # nuovo avanzamento da mostrare
+        self.shown: str | None = None      # tool di cui la riga di stato mostra l'avanzamento
+
+    def on_progress(self, name: str):
+        def update(value, total, message):
+            self.progress = {"name": name, "progress": value, "total": total, "message": message}
+            self.changed.set()
+        return update
+
+
+def progress_number(x) -> str:
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return str(x)
+    return thousands(int(x)) if x.is_integer() else f"{x:g}"
+
+
+def tool_progress_label(p: dict) -> str:
+    """Riga di stato di un tool che invia l'avanzamento: «Ricerca sul web: Scarico la pagina 3 · 3/10 (30%)»."""
+    text = tool_display_name(p["name"])
+    message = re.sub(r"\s+", " ", str(p.get("message") or "")).strip()[:200]
+    if message:
+        text += f": {message}"
+    value, total = p.get("progress"), p.get("total")
+    try:
+        if total and float(total) > 0:
+            pct = min(int(float(value) * 100 / float(total)), 100)
+            text += f" · {progress_number(value)}/{progress_number(total)} ({pct}%)"
+        elif not message and value is not None:
+            text += f" · {progress_number(value)}"
+    except (TypeError, ValueError):
+        pass
+    return text
 
 
 TOOL_INTERRUPTED = ("ERRORE: strumento interrotto dall'utente (tasto Stop) prima di restituire il risultato: "
@@ -1110,7 +1178,7 @@ async def execute_server_tools(body: dict, session: Session, assistant_msg: dict
         else:
             log.info("tool %s %s", name, raw_args)
             shown = len(media.shown)
-            results.append(await state["mcp"].call(name, args, media))
+            results.append(await state["mcp"].call(name, args, media, run.on_progress(name)))
             images[-1] = media.shown[shown:]
     results = await compactor.cap_tool_results(
         results, system_messages(session) + [assistant_msg], body.get("tools"), model,
@@ -1757,27 +1825,48 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
     def tick_timeout() -> float:
         return max(min(progress_timer.wait(), ping - (time.monotonic() - last_out)), 0.05)
 
-    async def waiting(task, phase, wake: asyncio.Event | None = None):
+    async def waiting(task, phase, wake: asyncio.Event | None = None, run: ToolRun | None = None):
         """Mentre `task` lavora: frasi di attesa e keepalive SSE (evita timeout lato client/reverse proxy).
-        `wake`: evento della compattazione che inizia, annunciata subito («Compatto la chat...»)."""
+        `wake`: evento della compattazione che inizia, annunciata subito («Compatto la chat...»).
+        `run`: tool in esecuzione; il loro avanzamento va nella riga di stato, al massimo ogni
+        TOOL_PROGRESS_SECONDS."""
         announced = False
+        pending, progress_at = False, -TOOL_PROGRESS_SECONDS
         while True:
-            waiters, wake_wait = {task}, None
+            waiters, wake_wait, progress_wait = {task}, None, None
             if wake is not None and not announced:
                 wake_wait = asyncio.ensure_future(wake.wait())
                 waiters.add(wake_wait)
-            done, _ = await asyncio.wait(waiters, timeout=tick_timeout(), return_when=asyncio.FIRST_COMPLETED)
-            if wake_wait is not None and not wake_wait.done():
-                wake_wait.cancel()
+            if run is not None and not pending:
+                progress_wait = asyncio.ensure_future(run.changed.wait())
+                waiters.add(progress_wait)
+            timeout = tick_timeout()
+            if pending:
+                timeout = max(min(timeout, TOOL_PROGRESS_SECONDS - (time.monotonic() - progress_at)), 0.05)
+            done, _ = await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            for w in (wake_wait, progress_wait):
+                if w is not None and not w.done():
+                    w.cancel()
             if wake is not None and not announced and wake.is_set():
                 announced = True
                 if note := status_event("Compattazione della chat…"):
                     yield note
                 if not CHAT_MARKDOWN and (note := status_chunk(COMPACT_START)):
                     yield note
+            if run is not None and run.changed.is_set():
+                run.changed.clear()
+                pending = True
             if task in done:
+                if run is not None and run.shown and (note := status_event(tool_display_name(run.shown), done=True)):
+                    yield note
                 return
-            if wake_wait is not None and wake_wait in done:
+            if pending and time.monotonic() - progress_at >= TOOL_PROGRESS_SECONDS and run.progress:
+                pending, progress_at = False, time.monotonic()
+                if note := status_event(tool_progress_label(run.progress)):
+                    run.shown = run.progress["name"]
+                    yield note
+                continue
+            if (wake_wait is not None and wake_wait in done) or (progress_wait is not None and progress_wait in done):
                 continue
             if phrase := progress_timer.due(phase):
                 yield progress_chunk(phrase)
@@ -2041,7 +2130,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
         run = ToolRun()
         task = asyncio.create_task(execute_server_tools(body, session, assistant, server, run))
         try:
-            async for out in waiting(task, "strumento"):
+            async for out in waiting(task, "strumento", run=run):
                 yield out
         except (GeneratorExit, asyncio.CancelledError):  # Stop durante i tool
             if not task.done():

@@ -9,7 +9,7 @@ import asyncio
 import sys
 
 import mcp.types as types
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 
 PORT, LOG_FILE = int(sys.argv[1]), sys.argv[2]
 READ_ONLY = types.ToolAnnotations(read_only_hint=True)
@@ -34,6 +34,15 @@ async def slow_tool(seconds: float = 6) -> str:
     await asyncio.sleep(seconds)
     note("slow_tool completato")
     return "fatto lentamente"
+
+
+@server.tool("progress_tool", title="Avanzamento di prova", annotations=READ_ONLY)
+async def progress_tool(ctx: Context, steps: int = 3, pause: float = 1.2) -> str:
+    """Tool che invia l'avanzamento (notifications/progress) a ogni passo"""
+    for i in range(1, steps + 1):
+        await asyncio.sleep(pause)
+        await ctx.report_progress(i, steps, f"passo {i} di {steps}")
+    return "avanzamento completato"
 
 
 @server.tool("invia_email")

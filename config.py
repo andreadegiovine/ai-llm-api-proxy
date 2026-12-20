@@ -96,7 +96,7 @@ MCP_URL = url("MCP_URL")  # vuoto = nessun server MCP
 MCP_TRANSPORT = text("MCP_TRANSPORT", "http").lower()
 if MCP_TRANSPORT not in ("http", "sse"):
     _errors.append(f"MCP_TRANSPORT={MCP_TRANSPORT!r}: valori ammessi http o sse")
-# Secondi massimi per l'esecuzione di un tool: poi viene annullato (0 = nessun limite)
+# Secondi senza segni di attività (risultato o avanzamento) dopo cui un tool viene annullato (0 = nessun limite)
 MCP_TOOL_TIMEOUT = number("MCP_TOOL_TIMEOUT", 600, minimum=0)
 
 # ---------------------------------------------------------------- server del proxy

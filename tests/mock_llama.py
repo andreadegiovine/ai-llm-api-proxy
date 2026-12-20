@@ -116,7 +116,9 @@ def decide(b: dict) -> tuple[str, str, list[tuple[str, dict]], list[str]]:
     if after_tool:
         tool = next(m for m in reversed(msgs) if m.get("role") == "tool")
         return "penso", f"Ecco il risultato: {tool['content'][:80]}", [], []
-    for word, call in (("meteo", ("get_weather", {"city": "Roma"})), ("lento", ("slow_tool", {"seconds": 6})),
+    for word, call in (("avanzamento lungo", ("progress_tool", {"steps": 4, "pause": 1.2})),
+                       ("avanzamento", ("progress_tool", {"steps": 3, "pause": 1.2})),
+                       ("meteo", ("get_weather", {"city": "Roma"})), ("lento", ("slow_tool", {"seconds": 6})),
                        ("invia", ("invia_email", {"testo": "ciao"}))):
         if word in text:
             return "penso", "", [call], []

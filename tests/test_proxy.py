@@ -256,3 +256,19 @@ def test_livello_ragionamento_lettura(proxy):
     tool = next(m for m in reqs[-1]["messages"] if m["role"] == "tool")["content"]
     assert "Livelli previsti dal template del modello: none, low, medium, high" in tool
     assert [b["reasoning_effort"] for b in reqs] == ["none", "none"]
+
+
+def test_avanzamento_dei_tool(proxy):
+    """Un tool MCP che invia l'avanzamento: riga di stato aggiornata mentre lavora, chiusa alla fine."""
+    out = proxy.chat([{"role": "user", "content": "mostra avanzamento"}])
+    events = [json.loads(line[5:])["event"]["data"] for line in out["raw"] if '"event"' in line]
+    assert {"description": "Avanzamento di prova: passo 2 di 3 · 2/3 (66%)", "done": False} in events
+    assert events[-1] == {"description": "Avanzamento di prova", "done": True}
+    assert "avanzamento completato" in out["content"]
+
+
+def test_timeout_di_inattivita(proxy_factory):
+    """MCP_TOOL_TIMEOUT conta dall'ultimo avanzamento: un tool lungo che si fa sentire non viene annullato."""
+    proxy = proxy_factory(MCP_TOOL_TIMEOUT=2)
+    out = proxy.chat([{"role": "user", "content": "avanzamento lungo"}])
+    assert "avanzamento completato" in out["content"] and "non ha risposto" not in out["content"]

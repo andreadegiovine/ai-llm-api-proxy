@@ -557,6 +557,22 @@ modelli restano visibili con il loro nome. Quando un client chiede il nome scelt
 nel nome del modello del motore. Vale con le funzioni del proxy attive: l'inoltro puro
 (`ENABLE_PROXY_FEATURES=false`) non modifica nulla.
 
+## Avanzamento dei tool
+
+I tool del server MCP possono inviare aggiornamenti mentre lavorano, con le notifiche di avanzamento di
+MCP (`notifications/progress`: lato server `await ctx.report_progress(progress, total, message)`). Il proxy
+le chiede a ogni chiamata e le mostra nella **riga di stato** di Open WebUI sopra la risposta, aggiornata al
+massimo una volta al secondo con l'ultimo dato:
+
+```
+Ricerca sul web: Scarico la pagina 3 di 10 · 3/10 (30%)
+```
+
+Titolo del tool, messaggio del tool e, se il tool indica il totale, avanzamento e percentuale. A tool finito
+la riga mostra il solo titolo (conclusa) e arriva il box come sempre. I tool che non inviano avanzamento
+funzionano come prima. Lato server, con streamable HTTP le risposte devono essere in streaming (SSE): con
+risposte JSON semplici le notifiche non arrivano.
+
 ## Stato del contesto (tool `context_status`)
 
 Il proxy espone al modello il tool `context_status` («Stato del contesto»), accanto a
@@ -625,8 +641,10 @@ allo stesso modo.
 
 ## Timeout
 
-- **Tool:** un tool MCP che non risponde entro `MCP_TOOL_TIMEOUT` secondi (default 600; 0 = nessun
-  limite) viene annullato e il modello riceve un errore che lo spiega.
+- **Tool:** un tool MCP che resta senza segni di attività per `MCP_TOOL_TIMEOUT` secondi (default 600;
+  0 = nessun limite) viene annullato e il modello riceve un errore che lo spiega. Il conteggio riparte a
+  ogni aggiornamento di avanzamento inviato dal tool (vedi [Avanzamento dei tool](#avanzamento-dei-tool)):
+  un tool lungo che si fa sentire non viene annullato.
 - **Motore d'inferenza:** se il motore non invia nulla per `LLAMA_READ_TIMEOUT` secondi (default 900) la
   richiesta viene considerata bloccata e il client riceve un errore.
 - **Connessione al server MCP persa durante un tool:** il proxy si riconnette. Ripete la chiamata solo

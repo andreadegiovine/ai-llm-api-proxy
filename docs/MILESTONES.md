@@ -443,6 +443,12 @@ _2026-12-20_
 - [x] `RELOAD_NOTICE_TOKENS` a 10000 di default
 - [x] Tool `reasoning_effort` («Livello ragionamento») al posto di `set_reasoning_effort`: senza `effort` mostra il livello attivo e i livelli del template del modello (`/props`), con `effort` lo cambia
 
+### M47 · Avanzamento dei tool MCP
+_2026-12-20_
+
+- [x] Il proxy passa `progress_callback` a `call_tool`: le notifiche di avanzamento dei tool (`notifications/progress`) vanno nella riga di stato di Open WebUI («Titolo: messaggio · 3/10 (30%)»), al massimo una volta al secondo
+- [x] `MCP_TOOL_TIMEOUT` diventa un limite di inattività: ogni avanzamento azzera il conteggio
+
 ---
 
 ## Prossimi passi

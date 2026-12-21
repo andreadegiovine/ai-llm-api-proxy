@@ -472,6 +472,13 @@ _2026-12-21_
 - [x] `THINKING_LEVEL` al posto di `ENABLE_THINKING` (stessi valori: `false`, `true`, `auto` o un livello di effort)
 - [x] I vecchi nomi `THINKING`, `CHAT_MARKDOWN` e `ENABLE_THINKING` sono ignorati, con un avviso nel log
 
+### M51 · Barra degli aggiornamenti come traccia
+_2026-12-21_
+
+- [x] Con `LIVE_MARKDOWN=true` e `THINKING_MARKDOWN=false`: «Ragionamento...» all'inizio di ogni ragionamento, poi chiuso con la durata («Ragionamento: 12s»)
+- [x] Con `LIVE_MARKDOWN=true` e `TOOLS_MARKDOWN=false`: inizio («Titolo del tool...») e fine di ogni giro di tool nella barra, anche senza avanzamento
+- [x] Se `TOOLS_MARKDOWN` o `THINKING_MARKDOWN` è `false` la barra non viene mai nascosta; l'ultimo aggiornamento è sempre chiuso (`done`)
+
 ---
 
 ## Prossimi passi

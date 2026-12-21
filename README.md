@@ -356,8 +356,10 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
     22% (45s / 3m 25s)» (percentuale letta, tempo trascorso / tempo totale stimato, aggiornati ogni 2 secondi
     se la percentuale cambia), infine «Chat caricata». Il proxy la invia nel campo `event` dei chunk, che
     Open WebUI passa all'interfaccia; gli altri client lo ignorano. Solo con `LIVE_MARKDOWN=true`: senza, la
-    chat resta testo semplice (es. da leggere a voce). Prima di ogni box e a fine risposta la barra viene
-    chiusa e nascosta (ultimo aggiornamento con `hidden: true`); in caso di errore resta visibile. Se il prompt supera la soglia ma non c'è niente da riassumere
+    chat resta testo semplice (es. da leggere a voce). Con `TOOLS_MARKDOWN=true` e `THINKING_MARKDOWN=true`, prima
+    di ogni box e a fine risposta la barra viene chiusa e nascosta (ultimo aggiornamento con `hidden: true`); in
+    caso di errore resta visibile. Se uno dei due è `false` la barra non sparisce mai: vedi
+    [Barra degli aggiornamenti](#barra-degli-aggiornamenti). Se il prompt supera la soglia ma non c'è niente da riassumere
     (es. il peso è tutto nel messaggio in corso) la compattazione non parte e la riga non compare.
   - `TOOLS_MARKDOWN=true`: a caricamento finito (al primo token della risposta) **un solo box**
     «Compattazione della chat» con tutte le fasi: esito (token prima e dopo, messaggi riassunti, risultati
@@ -416,7 +418,7 @@ indipendenti. I vecchi nomi `THINKING` e `CHAT_MARKDOWN` sono ignorati, con un a
 | `THINKING_MARKDOWN` | `false` | il ragionamento del modello arriva al client nel campo standard `reasoning_content`. Con `false` il client non lo riceve, ma il modello ragiona comunque: per disattivare il ragionamento del modello c'è `THINKING_LEVEL` |
 | `SPLIT_THINKING` | `false` | con `THINKING_MARKDOWN=true`, ogni ragionamento arriva come blocco `<think>...</think>` separato nel testo, nel punto in cui avviene (prima e dopo ogni tool), invece che in `reasoning_content` |
 | `TOOLS_MARKDOWN` | `false` | dopo ogni tool il box `<details type="tool_calls">` con argomenti, risultato e immagini restituite: il markdown che sostituisce quello nativo di Open WebUI per le risposte dei tool. Anche i box di compattazione e caricamento della chat |
-| `LIVE_MARKDOWN` | `false` | la barra degli aggiornamenti di Open WebUI sopra la risposta (evento `status`): compattazione, caricamento della chat con percentuale e tempi, avanzamento dei tool. Chiusa e nascosta prima di ogni box e a fine risposta |
+| `LIVE_MARKDOWN` | `false` | la barra degli aggiornamenti di Open WebUI sopra la risposta (evento `status`): compattazione, caricamento della chat con percentuale e tempi, avanzamento dei tool. Chiusa e nascosta prima di ogni box e a fine risposta, oppure sempre visibile se ragionamento o box non si vedono (vedi [Barra degli aggiornamenti](#barra-degli-aggiornamenti)) |
 | `TOOL_ANNOUNCEMENTS` | `false` | prima di usare un tool una frase di inizio uso («Cerco tra i contatti...», vedi [Annunci dei tool](#annunci-dei-tool)), più gli avvisi del proxy («Compatto la chat...», «Ricarico la chat compattata...», «Chat compattata caricata...», «Ricarico la chat...», «Chat caricata...», ultimo giro senza tool) |
 | `PROGRESS_PHRASES` | `false` | le [frasi di attesa](#frasi-di-attesa) durante ragionamenti e tool lunghi |
 
@@ -441,6 +443,20 @@ Con `SPLIT_THINKING=false` Open WebUI unisce tutti i ragionamenti in un solo blo
 risposta, perché tratta così `reasoning_content` quando c'è già del testo (anche box e annunci sono testo).
 Il blocco resta chiuso con la durata del primo ragionamento: il timer non riprende con quelli successivi.
 Per un blocco con la sua durata per ogni ragionamento serve `SPLIT_THINKING=true`.
+
+### Barra degli aggiornamenti
+
+Con `LIVE_MARKDOWN=true` la barra sopra la risposta di Open WebUI mostra le fasi mentre succedono
+(compattazione, caricamento della chat, avanzamento dei tool). Se ragionamento e box sono visibili
+(`THINKING_MARKDOWN=true` e `TOOLS_MARKDOWN=true`) la barra viene nascosta prima di ogni box e a fine
+risposta, perché le stesse informazioni sono già nella chat. Se uno dei due è `false` la barra resta come
+traccia di quello che è successo (cliccandola Open WebUI mostra lo storico delle fasi):
+
+- con `THINKING_MARKDOWN=false`, «Ragionamento...» quando il modello inizia a ragionare e «Ragionamento: 12s»
+  quando ha finito, a ogni giro;
+- con `TOOLS_MARKDOWN=false`, «Titolo del tool...» all'inizio di ogni tool e «Titolo del tool» alla fine,
+  anche per i tool che non inviano avanzamento;
+- l'ultimo aggiornamento è sempre chiuso, quindi a fine risposta la barra non resta animata.
 
 Ragionamenti, box, annunci e frasi di attesa non tornano al modello nei turni successivi: se un
 client li rimanda nella cronologia, il proxy li toglie.
@@ -585,7 +601,7 @@ Ricerca sul web: Scarico la pagina 3 di 10 · 3/10 (30%)
 ```
 
 Titolo del tool, messaggio del tool e, se il tool indica il totale, avanzamento e percentuale. A tool finito
-la barra viene chiusa e nascosta, poi arriva il box (con `TOOLS_MARKDOWN=true`). Solo con `LIVE_MARKDOWN=true`. I tool che non inviano avanzamento
+la barra viene chiusa (e nascosta, se ragionamento e box sono visibili), poi arriva il box (con `TOOLS_MARKDOWN=true`). Solo con `LIVE_MARKDOWN=true`. I tool che non inviano avanzamento
 funzionano come prima. Lato server, con streamable HTTP le risposte devono essere in streaming (SSE): con
 risposte JSON semplici le notifiche non arrivano.
 

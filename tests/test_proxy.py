@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -234,7 +235,7 @@ def test_livello_ragionamento_rifiutato(proxy):
 def test_rilettura_del_prompt(proxy_factory):
     """Rilettura senza compattazione (prompt_progress con molti token da leggere): riga di stato aggiornata durante
     il caricamento e un solo box «Chat caricata»; prompt_progress arriva al client solo se l'ha chiesto."""
-    p = proxy_factory(TOOLS_MARKDOWN="true", LIVE_MARKDOWN="true", RELOAD_NOTICE_TOKENS="100")
+    p = proxy_factory(TOOLS_MARKDOWN="true", LIVE_MARKDOWN="true", THINKING_MARKDOWN="true", RELOAD_NOTICE_TOKENS="100")
     out = p.chat([{"role": "user", "content": "fai una rilettura"}])
     events = [json.loads(line[5:])["event"]["data"] for line in out["raw"] if '"event"' in line]
     assert events[0] == {"description": "Caricamento della chat", "done": False}
@@ -262,7 +263,7 @@ def test_avanzamento_dei_tool(proxy_factory):
     """Un tool MCP che invia l'avanzamento: riga di stato aggiornata mentre lavora, poi chiusa e nascosta prima
     del box del tool. LIVE_MARKDOWN e TOOLS_MARKDOWN sono indipendenti; senza nessuno dei due la chat resta solo
     testo."""
-    proxy = proxy_factory(TOOLS_MARKDOWN="true", LIVE_MARKDOWN="true")
+    proxy = proxy_factory(TOOLS_MARKDOWN="true", LIVE_MARKDOWN="true", THINKING_MARKDOWN="true")
     out = proxy.chat([{"role": "user", "content": "mostra avanzamento"}])
     events = [json.loads(line[5:])["event"]["data"] for line in out["raw"] if '"event"' in line]
     assert {"description": "Avanzamento di prova: passo 2 di 3 · 2/3 (66%)", "done": False} in events
@@ -270,14 +271,30 @@ def test_avanzamento_dei_tool(proxy_factory):
     hidden_at = next(i for i, line in enumerate(out["raw"]) if '"hidden"' in line)
     box_at = next(i for i, line in enumerate(out["raw"]) if "&lt;details" in line or "<details" in line)
     assert hidden_at < box_at and "avanzamento completato" in out["content"]
-    live = proxy_factory(LIVE_MARKDOWN="true").chat([{"role": "user", "content": "mostra avanzamento"}])
-    assert any('"hidden"' in line for line in live["raw"]) and "<details" not in live["content"]
     boxes = proxy_factory(TOOLS_MARKDOWN="true").chat([{"role": "user", "content": "mostra avanzamento"}])
     assert not any('"event"' in line for line in boxes["raw"]) and "<details" in boxes["content"]
     plain = proxy_factory()  # tutto false
     out = plain.chat([{"role": "user", "content": "mostra avanzamento"}])
     assert not any('"event"' in line for line in out["raw"]) and "avanzamento completato" in out["content"]
     assert "<details" not in out["content"] and not out["reasoning"]
+
+
+def test_barra_come_traccia(proxy_factory):
+    """LIVE_MARKDOWN senza ragionamento o box visibili: «Ragionamento...» chiuso con la durata, inizio e fine dei
+    tool, barra mai nascosta e ultimo aggiornamento chiuso."""
+    out = proxy_factory(LIVE_MARKDOWN="true").chat([{"role": "user", "content": "mostra avanzamento"}])
+    events = [json.loads(line[5:])["event"]["data"] for line in out["raw"] if '"event"' in line]
+    descriptions = [e["description"] for e in events]
+    assert not any(e.get("hidden") for e in events) and events[-1]["done"]
+    assert "<details" not in out["content"] and not out["reasoning"]
+    assert descriptions[0] == "Ragionamento..." and re.fullmatch(r"Ragionamento: \d+s", descriptions[1])
+    assert descriptions[2] == "Avanzamento di prova..." and "Avanzamento di prova: passo 2 di 3 · 2/3 (66%)" in descriptions
+    assert {"description": "Avanzamento di prova", "done": True} in events
+    boxes = proxy_factory(LIVE_MARKDOWN="true", TOOLS_MARKDOWN="true").chat(
+        [{"role": "user", "content": "mostra avanzamento"}])
+    events = [json.loads(line[5:])["event"]["data"] for line in boxes["raw"] if '"event"' in line]
+    assert not any(e.get("hidden") for e in events) and events[-1]["done"] and "<details" in boxes["content"]
+    assert "Avanzamento di prova..." not in [e["description"] for e in events]  # c'è il box
 
 
 def test_timeout_di_inattivita(proxy_factory):
@@ -290,7 +307,7 @@ def test_timeout_di_inattivita(proxy_factory):
 def test_compattazione_fasi_e_box(proxy_factory, small_llama):
     """Compattazione automatica: righe di stato «Compattazione della chat», «Caricamento della chat», «Chat
     caricata» e un solo box «Compattazione della chat» con l'esito e i dettagli del caricamento."""
-    p = proxy_factory(LLAMA_URL=small_llama, TOOLS_MARKDOWN="true", LIVE_MARKDOWN="true")
+    p = proxy_factory(LLAMA_URL=small_llama, TOOLS_MARKDOWN="true", LIVE_MARKDOWN="true", THINKING_MARKDOWN="true")
     h = []
     for i in range(3):
         h += [{"role": "user", "content": f"domanda {i} " + "parola " * 900},
@@ -311,7 +328,7 @@ def test_compattazione_fasi_e_box(proxy_factory, small_llama):
 def test_niente_da_compattare_senza_righe_di_stato(proxy_factory, small_llama):
     """Prompt oltre la soglia ma tutto nel turno in corso: niente da riassumere, quindi nessuna riga
     «Compattazione della chat» (prima compariva a ogni giro senza che succedesse nulla)."""
-    p = proxy_factory(LLAMA_URL=small_llama, TOOLS_MARKDOWN="true", LIVE_MARKDOWN="true")
+    p = proxy_factory(LLAMA_URL=small_llama, TOOLS_MARKDOWN="true", LIVE_MARKDOWN="true", THINKING_MARKDOWN="true")
     out = p.chat([{"role": "user", "content": "domanda lunga " + "parola " * 1500}])
     assert "niente da compattare" in p.logs()
     assert not any("Compattazione" in line for line in out["raw"] if '"event"' in line)

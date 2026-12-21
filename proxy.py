@@ -63,6 +63,8 @@ MAX_TOOL_ROUNDS, TOOL_REPEAT_LIMIT = config.MAX_TOOL_ROUNDS, config.TOOL_REPEAT_
 THINKING_MARKDOWN, SPLIT_THINKING = config.THINKING_MARKDOWN, config.SPLIT_THINKING
 THINK = THINKING_MARKDOWN and SPLIT_THINKING  # ragionamenti come blocchi <think> separati nel testo
 TOOLS_MARKDOWN, LIVE_MARKDOWN = config.TOOLS_MARKDOWN, config.LIVE_MARKDOWN
+# barra degli aggiornamenti sempre visibile (mai nascosta) se ragionamento o box non si vedono: resta la traccia
+KEEP_BAR = not (TOOLS_MARKDOWN and THINKING_MARKDOWN)
 TOOL_ANNOUNCEMENTS, PROGRESS_PHRASES = config.TOOL_ANNOUNCEMENTS, config.PROGRESS_PHRASES
 MODEL_NAME = config.MODEL_NAME
 THINKING_LEVEL = config.THINKING_LEVEL
@@ -938,6 +940,7 @@ CHAT_RELOAD_TOOL_TITLE = "Caricamento della chat"
 COMPACT_STATUS = "Compattazione della chat"  # righe di stato (Open WebUI) delle fasi
 RELOAD_STATUS = "Caricamento della chat"
 LOADED_STATUS = "Chat caricata"
+THINKING_STATUS = "Ragionamento"
 RELOAD_STATUS_SECONDS = 2  # ogni quanto si aggiorna la riga di stato durante il caricamento
 TOOL_PROGRESS_SECONDS = 1  # ... e durante un tool che invia l'avanzamento
 
@@ -1068,6 +1071,7 @@ class ToolRun:
         self.progress: dict | None = None  # ultimo avanzamento inviato da un tool (notifications/progress)
         self.changed = asyncio.Event()     # nuovo avanzamento da mostrare
         self.shown: str | None = None      # tool di cui la riga di stato mostra l'avanzamento
+        self.label: str | None = None      # tool del giro nella riga di stato (senza TOOLS_MARKDOWN)
 
     def on_progress(self, name: str):
         def update(value, total, message):
@@ -1856,8 +1860,8 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
                 run.changed.clear()
                 pending = True
             if task in done:
-                if run is not None and run.shown and (note := status_event(tool_display_name(run.shown), done=True)
-                                                      + hide_bar()):
+                label = run and (run.label or (run.shown and tool_display_name(run.shown)))
+                if label and (note := status_event(label, done=True) + hide_bar()):
                     yield note  # barra chiusa e nascosta prima del box del tool
                 return
             if pending and time.monotonic() - progress_at >= TOOL_PROGRESS_SECONDS and run.progress:
@@ -1877,18 +1881,22 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
         """Riga di stato sopra la risposta (evento "status" di Open WebUI, inoltrato dal campo `event` dei chunk):
         a differenza del testo si aggiorna. Gli altri client ignorano il campo. Solo con LIVE_MARKDOWN: senza, la
         chat resta testo semplice (es. da leggere a voce)."""
-        nonlocal bar_visible
+        nonlocal bar_visible, bar_last
         if not interactive or not LIVE_MARKDOWN:
             return ""
-        bar_visible = True
+        bar_visible, bar_last = True, (description, done)
         return chunk({}, extra={"event": {"type": "status", "data": {"description": description, "done": done}}})
 
     def hide_bar() -> str:
         """Nasconde la barra degli aggiornamenti (prima di un box e a fine risposta): Open WebUI non la mostra se
-        l'ultimo aggiornamento ha hidden=true."""
+        l'ultimo aggiornamento ha hidden=true. Con KEEP_BAR (ragionamento o box non visibili) la barra resta come
+        traccia di quello che è successo: l'ultimo aggiornamento viene solo chiuso (done), senza animazione."""
         nonlocal bar_visible
         if not bar_visible:
             return ""
+        if KEEP_BAR:
+            description, done = bar_last
+            return "" if done else status_event(description, done=True)
         bar_visible = False
         return chunk({}, extra={"event": {"type": "status", "data": {"description": "", "done": True,
                                                                        "hidden": True}}})
@@ -1922,6 +1930,16 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
     thinking_ok = _CONFIGURED  # livello di ragionamento già accettato dal motore in questa risposta
     reload: Reload | None = None  # rilettura del prompt in corso (riga di stato e box di fine caricamento)
     bar_visible = False  # barra degli aggiornamenti di Open WebUI visibile (da nascondere prima dei box e alla fine)
+    bar_last = ("", True)  # ultimo aggiornamento inviato: descrizione e se è chiuso
+    thinking_since: float | None = None  # ragionamento in corso (riga «Ragionamento...» senza THINKING_MARKDOWN)
+
+    def thinking_end() -> str:
+        """Fine del ragionamento: riga chiusa con la durata (senza THINKING_MARKDOWN il ragionamento non si vede)."""
+        nonlocal thinking_since
+        if thinking_since is None:
+            return ""
+        seconds, thinking_since = time.monotonic() - thinking_since, None
+        return status_event(f"{THINKING_STATUS}: {duration(seconds)}", done=True)
     announce = announce_tracker()
     progress_timer = progress.Progress(state.get("progress_phrases") or {}
                                        if PROGRESS_PHRASES and interactive else {})
@@ -2061,6 +2079,14 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
                     for ch in data.get("choices") or []:
                         delta = ch.get("delta") or {}
                         finish = ch.get("finish_reason") or finish
+                        if not THINKING_MARKDOWN:  # ragionamento non visibile: inizio e durata nella barra
+                            if delta.get("reasoning_content") or delta.get("reasoning"):
+                                if thinking_since is None:
+                                    thinking_since = time.monotonic()
+                                    if note := status_event(f"{THINKING_STATUS}..."):
+                                        yield note
+                            elif (delta.get("content") or delta.get("tool_calls")) and (note := thinking_end()):
+                                yield note
                         if delta.get("tool_calls"):
                             phase = "preparazione"
                         elif delta.get("reasoning_content") or delta.get("reasoning"):
@@ -2106,6 +2132,8 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
 
         if closing := close_think():
             yield chunk({"content": closing})
+        if note := thinking_end():
+            yield note
         state["compactor"].calibrate(body["messages"], body.get("tools"), body.get("model"), round_prompt_tokens)
 
         log_exchange("llama_response", request_id, {
@@ -2148,6 +2176,10 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
         tools_done += len(server)
         assistant = assistant_tool_message("".join(text_parts), server, "".join(thought_parts))
         run = ToolRun()
+        if not TOOLS_MARKDOWN:  # senza box: i tool compaiono nella barra (inizio e fine)
+            run.label = ", ".join(dict.fromkeys(tool_display_name(c["function"]["name"]) for c in server))
+            if note := status_event(f"{run.label}..."):
+                yield note
         task = asyncio.create_task(execute_server_tools(body, session, assistant, server, run))
         try:
             async for out in waiting(task, "strumento", run=run):

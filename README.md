@@ -9,9 +9,10 @@ lo chiami (Open WebUI, app, script), il proxy:
 - fa **streaming reale** token per token, anche tra un giro di tool e l'altro;
 - inoltra le **statistiche di llama.cpp** (`usage`, `timings`: token, tempi, velocità,
   `prompt_progress`), sommate su tutti i giri di tool della risposta;
-- di default risponde come llama.cpp: testo nel campo `content` e ragionamento nel campo standard
-  `reasoning_content`. Si possono attivare **singolarmente** i ragionamenti separati come `<think>`
-  (`SPLIT_THINKING`), il box nativo dei tool di Open WebUI (`CHAT_MARKDOWN`), gli annunci dei tool con
+- di default al client arriva solo il testo della risposta (campo `content`). Si possono attivare
+  **singolarmente** il ragionamento (`THINKING_MARKDOWN`, nel campo standard `reasoning_content` o come
+  `<think>` separati con `SPLIT_THINKING`), il box nativo dei tool di Open WebUI (`TOOLS_MARKDOWN`), la barra
+  degli aggiornamenti live di Open WebUI (`LIVE_MARKDOWN`), gli annunci dei tool con
   **frasi naturali** pensate per le conversazioni vocali (`TOOL_ANNOUNCEMENTS`) e le **frasi di
   attesa** (`PROGRESS_PHRASES`);
 - può presentare il modello ai client con un nome scelto (`MODEL_NAME`) ed eroga anche
@@ -154,7 +155,7 @@ reinserire dopo ogni aggiornamento, conviene metterle nel servizio (vedi sotto).
 ### Variabili fisse nel servizio systemd
 
 Le variabili che hai personalizzato (indirizzi di llama.cpp e MCP, API key, opzioni come
-`CHAT_MARKDOWN`) conviene metterle in `/etc/llm-proxy/llm-proxy.env`, fuori dalla repo. Il servizio
+`TOOLS_MARKDOWN`) conviene metterle in `/etc/llm-proxy/llm-proxy.env`, fuori dalla repo. Il servizio
 della repo lo carica (`EnvironmentFile=-/etc/llm-proxy/llm-proxy.env`; il `-` lo rende facoltativo) e le
 sue variabili hanno la precedenza su `.env`. Così `.env` può essere sostituito a ogni aggiornamento con
 `.env.example` senza perdere la configurazione.
@@ -173,7 +174,9 @@ sue variabili hanno la precedenza su `.env`. Così `.env` può essere sostituito
    MCP_URL=http://192.168.1.11:8000/mcp
    MCP_TRANSPORT=http
    PROXY_API_KEYS=chiave-openwebui,chiave-telefono
-   CHAT_MARKDOWN=true
+   THINKING_MARKDOWN=true
+   TOOLS_MARKDOWN=true
+   LIVE_MARKDOWN=true
    ```
 
 2. Rendilo leggibile solo da root (systemd lo legge prima di avviare il servizio con l'utente
@@ -352,16 +355,17 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
     chat» (mentre il modello scrive il riassunto), «Caricamento della chat», poi «Caricamento della chat:
     22% (45s / 3m 25s)» (percentuale letta, tempo trascorso / tempo totale stimato, aggiornati ogni 2 secondi
     se la percentuale cambia), infine «Chat caricata». Il proxy la invia nel campo `event` dei chunk, che
-    Open WebUI passa all'interfaccia; gli altri client lo ignorano. Solo con `CHAT_MARKDOWN=true`: senza, la
+    Open WebUI passa all'interfaccia; gli altri client lo ignorano. Solo con `LIVE_MARKDOWN=true`: senza, la
     chat resta testo semplice (es. da leggere a voce). Prima di ogni box e a fine risposta la barra viene
     chiusa e nascosta (ultimo aggiornamento con `hidden: true`); in caso di errore resta visibile. Se il prompt supera la soglia ma non c'è niente da riassumere
     (es. il peso è tutto nel messaggio in corso) la compattazione non parte e la riga non compare.
-  - `CHAT_MARKDOWN=true`: a caricamento finito (al primo token della risposta) **un solo box**
+  - `TOOLS_MARKDOWN=true`: a caricamento finito (al primo token della risposta) **un solo box**
     «Compattazione della chat» con tutte le fasi: esito (token prima e dopo, messaggi riassunti, risultati
     alleggeriti) e caricamento (token letti e già in cache, tempo, token/s). Un box già scritto nel testo non
     si può aggiornare: per questo i dettagli arrivano alla fine e l'avanzamento sta nella riga di stato.
-  - `CHAT_MARKDOWN=false` con `TOOL_ANNOUNCEMENTS=true`: anche le righe «Compatto la chat...», «Ricarico
-    la chat compattata...» e «Chat compattata caricata...».
+  - `TOOLS_MARKDOWN=false` con `TOOL_ANNOUNCEMENTS=true`: al posto del box le righe di testo «Compatto la
+    chat...», «Ricarico la chat compattata...» e «Chat compattata caricata...». Con entrambe `false` al client
+    non arriva niente.
   - Quando è il modello a chiamare il tool `compact_memory`, il box «Compattazione della chat» è quello del
     tool; a caricamento finito arriva il box «Caricamento della chat» con i dettagli del caricamento.
 - **Riletture senza compattazione.** Il motore rilegge una parte lunga del prompt anche in altri casi: livello
@@ -369,7 +373,7 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
   prompt), cache del motore usata da un'altra chat, motore riavviato. Il proxy chiede sempre al motore
   l'avanzamento della lettura del prompt (`return_progress`, supportato da llama.cpp e strata) e, quando i
   token da leggere sono almeno `RELOAD_NOTICE_TOKENS` (default 10000), mostra nella riga di stato
-  «Caricamento della chat», «Caricamento della chat: …%» e «Chat caricata», più (con `CHAT_MARKDOWN=true`)
+  «Caricamento della chat», «Caricamento della chat: …%» e «Chat caricata» (con `LIVE_MARKDOWN=true`), più (con `TOOLS_MARKDOWN=true`)
   un solo box «Caricamento della chat» con i dettagli. La riga compare al primo dato di avanzamento, dopo il primo blocco letto.
   `RELOAD_NOTICE_TOKENS=0`: solo dopo una compattazione. I dati di avanzamento (`prompt_progress`) arrivano
   al client solo se li ha chiesti lui (es. interfaccia web di llama.cpp).
@@ -402,23 +406,25 @@ altri motori possono non avere:
 
 ## Cosa vede il client
 
-Di default il proxy risponde come llama.cpp: il testo del modello nel campo `content` e il
-ragionamento nel campo standard `reasoning_content`, che ogni client mostra a modo suo. Il resto si
-attiva **singolarmente**, con variabili indipendenti:
+Di default al client arriva solo il testo del modello, nel campo `content`: niente ragionamento, box o
+aggiornamenti (es. una chat da leggere a voce). Il resto si attiva **singolarmente**, con variabili
+indipendenti. I vecchi nomi `THINKING` e `CHAT_MARKDOWN` sono ignorati, con un avviso nel log: al loro posto
+`THINKING_MARKDOWN` e `TOOLS_MARKDOWN` più `LIVE_MARKDOWN` (e `THINKING_LEVEL` al posto di `ENABLE_THINKING`).
 
 | Variabile | Default | Con `true` |
 |---|---|---|
-| `THINKING` | `true` | il ragionamento del modello arriva al client nel campo standard `reasoning_content`. Con `false` il client non lo riceve, ma il modello ragiona comunque: per disattivare il ragionamento del modello c'è `ENABLE_THINKING` |
-| `SPLIT_THINKING` | `false` | con `THINKING=true`, ogni ragionamento arriva come blocco `<think>...</think>` separato nel testo, nel punto in cui avviene (prima e dopo ogni tool), invece che in `reasoning_content` |
-| `CHAT_MARKDOWN` | `false` | dopo ogni tool il box `<details type="tool_calls">` con argomenti, risultato e immagini restituite: il markdown che sostituisce quello nativo di Open WebUI per le risposte dei tool |
+| `THINKING_MARKDOWN` | `false` | il ragionamento del modello arriva al client nel campo standard `reasoning_content`. Con `false` il client non lo riceve, ma il modello ragiona comunque: per disattivare il ragionamento del modello c'è `THINKING_LEVEL` |
+| `SPLIT_THINKING` | `false` | con `THINKING_MARKDOWN=true`, ogni ragionamento arriva come blocco `<think>...</think>` separato nel testo, nel punto in cui avviene (prima e dopo ogni tool), invece che in `reasoning_content` |
+| `TOOLS_MARKDOWN` | `false` | dopo ogni tool il box `<details type="tool_calls">` con argomenti, risultato e immagini restituite: il markdown che sostituisce quello nativo di Open WebUI per le risposte dei tool. Anche i box di compattazione e caricamento della chat |
+| `LIVE_MARKDOWN` | `false` | la barra degli aggiornamenti di Open WebUI sopra la risposta (evento `status`): compattazione, caricamento della chat con percentuale e tempi, avanzamento dei tool. Chiusa e nascosta prima di ogni box e a fine risposta |
 | `TOOL_ANNOUNCEMENTS` | `false` | prima di usare un tool una frase di inizio uso («Cerco tra i contatti...», vedi [Annunci dei tool](#annunci-dei-tool)), più gli avvisi del proxy («Compatto la chat...», «Ricarico la chat compattata...», «Chat compattata caricata...», «Ricarico la chat...», «Chat caricata...», ultimo giro senza tool) |
 | `PROGRESS_PHRASES` | `false` | le [frasi di attesa](#frasi-di-attesa) durante ragionamenti e tool lunghi |
 
 `<think>` e `<details …>` sono convenzioni di Open WebUI: gli altri client li mostrerebbero grezzi.
 Lo standard OpenAI che segue llama.cpp non ha un campo per i risultati di tool eseguiti dal server:
-senza `CHAT_MARKDOWN` i client mostrano solo testo e ragionamento.
+senza `TOOLS_MARKDOWN` i client mostrano solo testo e ragionamento.
 
-Con `SPLIT_THINKING=true` e `CHAT_MARKDOWN=true`, in Open WebUI una risposta con un tool appare come:
+Con `THINKING_MARKDOWN=true`, `SPLIT_THINKING=true` e `TOOLS_MARKDOWN=true`, in Open WebUI una risposta con un tool appare come:
 ragionamento → annuncio (se attivo) → box nativo del tool (argomenti in ingresso, risultato in uscita;
 i tool falliti sono segnati come errore) → ragionamento → risposta. Il box compare quando il tool ha
 finito.
@@ -427,12 +433,14 @@ Le immagini restituite da un tool (es. le anteprime di `cerca_immagini`, uno scr
 sotto il box, anche quando è chiuso, come quando Open WebUI esegue i tool da solo: il proxy le mette
 nell'attributo `files` del box. Vengono mostrate all'utente anche con `TOOL_IMAGES=false`. Restano
 salvate in base64 nella chat di Open WebUI, che quindi occupa più spazio; il proxy toglie i box dalla
-cronologia rimandata dal client, quindi non pesano sul modello. Con `CHAT_MARKDOWN=false` le immagini
+cronologia rimandata dal client, quindi non pesano sul modello. Con `TOOLS_MARKDOWN=false` le immagini
 dei tool arrivano solo al modello: per mostrarle all'utente il modello deve scrivere il loro markdown nella
 risposta (`![descrizione](URL)`).
 
 Con `SPLIT_THINKING=false` Open WebUI unisce tutti i ragionamenti in un solo blocco in cima alla
-risposta, perché tratta così `reasoning_content` quando c'è già del testo.
+risposta, perché tratta così `reasoning_content` quando c'è già del testo (anche box e annunci sono testo).
+Il blocco resta chiuso con la durata del primo ragionamento: il timer non riprende con quelli successivi.
+Per un blocco con la sua durata per ogni ragionamento serve `SPLIT_THINKING=true`.
 
 Ragionamenti, box, annunci e frasi di attesa non tornano al modello nei turni successivi: se un
 client li rimanda nella cronologia, il proxy li toglie.
@@ -469,7 +477,7 @@ contatto...» al posto del nome del tool. Con `false` (default) le frasi non ven
   tool si usano le frasi della revisione. Un tool con meno di 3 frasi valide viene
   rigenerato una volta alla fine; se ne restano meno di 2 usa le frasi generiche. Il modello lavora senza
   ragionamento, con i parametri di campionamento (temperatura, top_p…) impostati in `llama-server`; con
-  `ANNOUNCEMENTS_THINKING=true` il ragionamento si attiva (a prescindere da `ENABLE_THINKING`): frasi un
+  `ANNOUNCEMENTS_THINKING=true` il ragionamento si attiva (a prescindere da `THINKING_LEVEL`): frasi un
   po' più curate, ma generazione molto più lenta, anche 15 minuti per gruppo, con llama.cpp occupato. I
   testi completi sono `GENERATION_PROMPT`, `REVIEW_PROMPT`, `VALIDATION_PROMPT` e `RULES` in
   `announcements.py`. Ogni gruppo di 5 tool richiede circa 2 minuti.
@@ -577,7 +585,7 @@ Ricerca sul web: Scarico la pagina 3 di 10 · 3/10 (30%)
 ```
 
 Titolo del tool, messaggio del tool e, se il tool indica il totale, avanzamento e percentuale. A tool finito
-la barra viene chiusa e nascosta, poi arriva il box come sempre. Solo con `CHAT_MARKDOWN=true`. I tool che non inviano avanzamento
+la barra viene chiusa e nascosta, poi arriva il box (con `TOOLS_MARKDOWN=true`). Solo con `LIVE_MARKDOWN=true`. I tool che non inviano avanzamento
 funzionano come prima. Lato server, con streamable HTTP le risposte devono essere in streaming (SSE): con
 risposte JSON semplici le notifiche non arrivano.
 
@@ -675,7 +683,7 @@ generazione di titolo, tag e domande suggerite), oppure si affidano a un altro m
 
 ## Attivare o disattivare il ragionamento
 
-`ENABLE_THINKING` decide se e quanto il modello ragiona (thinking) prima di rispondere:
+`THINKING_LEVEL` decide se e quanto il modello ragiona (thinking) prima di rispondere:
 
 | Valore | Effetto |
 |---|---|
@@ -698,19 +706,19 @@ avere effetto: in quel caso usa `--reasoning off` all'avvio di `llama-server`.
 
 Il tool «Livello ragionamento» ha un parametro facoltativo, `effort`.
 
-- **Senza `effort`** mostra il livello attivo e da dove viene (scelto per la chat, `ENABLE_THINKING` o
+- **Senza `effort`** mostra il livello attivo e da dove viene (scelto per la chat, `THINKING_LEVEL` o
   deciso dal motore) e i livelli previsti dal **template del modello**, letto da `/props` (llama.cpp e
   strata): es. Qwen4 su strata `xhigh, high, low, off` (predefinito `high`). Il motore può accettare anche
   altri nomi per gli stessi livelli (strata su Qwen4 tratta `medium` come `high`); se il template non li
   elenca, il tool lo dice.
-- **Con `effort`** cambia il livello per la **sola chat in corso**, al posto di `ENABLE_THINKING`. Il modello
+- **Con `effort`** cambia il livello per la **sola chat in corso**, al posto di `THINKING_LEVEL`. Il modello
   lo fa quando l'utente lo chiede («ragiona di più», «rispondi senza ragionare», «imposta l'effort a
   xhigh»). Il livello può essere:
 
 - `spento` o `acceso` (livello deciso dal motore);
 - un livello di effort qualsiasi (`low`, `high`, `xhigh`, `max`...): il proxy non lo confronta con un elenco,
   perché i motori non pubblicano i livelli accettati;
-- `predefinito`, che torna a `ENABLE_THINKING`.
+- `predefinito`, che torna a `THINKING_LEVEL`.
 
 Il nuovo livello vale già dal passaggio successivo della stessa risposta e poi per tutta la chat. Viene
 salvato nel database history con il turno in cui è cambiato, quindi segue rami e rigenerazioni:

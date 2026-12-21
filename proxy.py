@@ -60,12 +60,12 @@ LLAMA_URL, LLAMA_API_KEY, LLAMA_READ_TIMEOUT = config.LLAMA_URL, config.LLAMA_AP
 MCP_URL, MCP_TRANSPORT, MCP_TOOL_TIMEOUT = config.MCP_URL, config.MCP_TRANSPORT, config.MCP_TOOL_TIMEOUT
 SYSTEM_PROMPT_FILE = config.SYSTEM_PROMPT_FILE
 MAX_TOOL_ROUNDS, TOOL_REPEAT_LIMIT = config.MAX_TOOL_ROUNDS, config.TOOL_REPEAT_LIMIT
-THINKING, SPLIT_THINKING = config.THINKING, config.SPLIT_THINKING
-THINK = THINKING and SPLIT_THINKING  # ragionamenti come blocchi <think> separati nel testo
-CHAT_MARKDOWN, TOOL_ANNOUNCEMENTS, PROGRESS_PHRASES = (config.CHAT_MARKDOWN, config.TOOL_ANNOUNCEMENTS,
-                                                       config.PROGRESS_PHRASES)
+THINKING_MARKDOWN, SPLIT_THINKING = config.THINKING_MARKDOWN, config.SPLIT_THINKING
+THINK = THINKING_MARKDOWN and SPLIT_THINKING  # ragionamenti come blocchi <think> separati nel testo
+TOOLS_MARKDOWN, LIVE_MARKDOWN = config.TOOLS_MARKDOWN, config.LIVE_MARKDOWN
+TOOL_ANNOUNCEMENTS, PROGRESS_PHRASES = config.TOOL_ANNOUNCEMENTS, config.PROGRESS_PHRASES
 MODEL_NAME = config.MODEL_NAME
-ENABLE_THINKING = config.ENABLE_THINKING
+THINKING_LEVEL = config.THINKING_LEVEL
 AUTO_COMPACT, ENABLE_COMPACT_TOOL, ENABLE_CONTEXT_TOOL = (config.AUTO_COMPACT, config.ENABLE_COMPACT_TOOL,
                                                           config.ENABLE_CONTEXT_TOOL)
 ENABLE_THINKING_TOOL = config.ENABLE_THINKING_TOOL
@@ -435,9 +435,9 @@ async def lifespan(app):
         if ENABLE_PROXY_FEATURES:
             mcp.start()
         log.info("al client: ragionamento %s, ragionamenti separati <think> %s, markdown dei tool %s, "
-                 "annunci dei tool %s, frasi di attesa %s%s",
-                 *("sì" if x else "no" for x in (THINKING, THINK, CHAT_MARKDOWN, TOOL_ANNOUNCEMENTS,
-                                                  PROGRESS_PHRASES)),
+                 "aggiornamenti live %s, annunci dei tool %s, frasi di attesa %s%s",
+                 *("sì" if x else "no" for x in (THINKING_MARKDOWN, THINK, TOOLS_MARKDOWN, LIVE_MARKDOWN,
+                                                  TOOL_ANNOUNCEMENTS, PROGRESS_PHRASES)),
                  f", modello presentato come '{MODEL_NAME}'" if MODEL_NAME else "")
         log.info("funzioni del proxy %s; log degli scambi %s", "attive" if ENABLE_PROXY_FEATURES
                  else "disattivate (inoltro puro a llama.cpp)", EXCHANGE_LOG if LOG_EXCHANGES else "disattivato")
@@ -544,14 +544,14 @@ _CONFIGURED = object()
 
 
 def apply_thinking(body: dict, setting=_CONFIGURED, client: tuple | None = None):
-    """Ragionamento del modello secondo `setting` (di default ENABLE_THINKING), anche se il client chiede altro:
+    """Ragionamento del modello secondo `setting` (di default THINKING_LEVEL), anche se il client chiede altro:
     False lo spegne, True lo accende, un livello (es. "high") lo accende con quell'effort, None ("auto") lascia
     i campi del client. enable_thinking è letto dai template Qwen e simili; reasoning_effort è il campo con cui
     llama.cpp e strata ricevono il livello ("none" = spento con qualunque template).
     client: (chat_template_kwargs, reasoning_effort) inviati dal client, da cui ripartire: a ogni giro il livello
     può cambiare (tool "Livello ragionamento")."""
     if setting is _CONFIGURED:
-        setting = ENABLE_THINKING
+        setting = THINKING_LEVEL
     if client is not None:
         kwargs, effort = client
         body.pop("chat_template_kwargs", None)
@@ -573,8 +573,8 @@ def apply_thinking(body: dict, setting=_CONFIGURED, client: tuple | None = None)
 
 
 def chat_thinking(session: Session) -> bool | str | None:
-    """Livello di ragionamento della chat: quello scelto con il tool, altrimenti ENABLE_THINKING."""
-    return ENABLE_THINKING if session.effort is None else session.effort
+    """Livello di ragionamento della chat: quello scelto con il tool, altrimenti THINKING_LEVEL."""
+    return THINKING_LEVEL if session.effort is None else session.effort
 
 
 THINKING_TOOL_NAME = "reasoning_effort"
@@ -663,13 +663,13 @@ async def chat_thinking_tool(session: Session, args: dict, call_id: str) -> str:
     current = chat_thinking(session)
     if session.effort is not None:
         source = "scelto per questa chat"
-    elif ENABLE_THINKING is not None:
-        source = "impostazione del proxy, ENABLE_THINKING"
+    elif THINKING_LEVEL is not None:
+        source = "impostazione del proxy, THINKING_LEVEL"
     else:
-        source = "ENABLE_THINKING=auto"
+        source = "THINKING_LEVEL=auto"
     lines = [f"Livello di ragionamento attivo: {describe_thinking(current)} ({source})."]
     if session.effort is not None:
-        lines.append(f"Predefinito del proxy: {describe_thinking(ENABLE_THINKING)}.")
+        lines.append(f"Predefinito del proxy: {describe_thinking(THINKING_LEVEL)}.")
     levels, default = await template_efforts()
     if levels:
         lines.append("Livelli previsti dal template del modello: " + ", ".join(levels)
@@ -701,7 +701,7 @@ def set_chat_thinking(session: Session, word: str, call_id: str) -> str:
     log.info("conversazione %s: livello di ragionamento %s", session.conv_id,
              describe_thinking(new) if new is not None else "predefinito")
     if new is None:
-        return f"Livello di ragionamento della chat riportato al predefinito: {describe_thinking(ENABLE_THINKING)}."
+        return f"Livello di ragionamento della chat riportato al predefinito: {describe_thinking(THINKING_LEVEL)}."
     return f"Livello di ragionamento della chat impostato: {describe_thinking(new)}. Vale da subito."
 
 
@@ -722,7 +722,7 @@ def thinking_rejection(session: Session, failure: str) -> dict:
     richiesta ripetuta il risultato del tool diventa l'errore del motore, così il modello lo riferisce."""
     level = session.effort
     call_id, previous = session.effort_call or (None, None)
-    used = ENABLE_THINKING if previous is None else previous
+    used = THINKING_LEVEL if previous is None else previous
     detail = engine_error_text(failure)
     return {
         "previous": previous, "setting": used, "call_id": call_id, "level": level, "detail": detail,
@@ -955,8 +955,8 @@ def note_reload(session: Session, info, box_pending: bool = False):
 
 
 def compact_box(info) -> str | None:
-    """Compattazione automatica come box di un tool (CHAT_MARKDOWN), con l'esito: come gli altri tool."""
-    if not (CHAT_MARKDOWN and info and (compaction_changed(info) or info.get("error"))):
+    """Compattazione automatica come box di un tool (TOOLS_MARKDOWN), con l'esito: come gli altri tool."""
+    if not (TOOLS_MARKDOWN and info and (compaction_changed(info) or info.get("error"))):
         return None
     call = {"id": f"compact_{uuid.uuid4().hex[:12]}",
             "function": {"name": compact_tool.TOOL_NAME, "arguments": json.dumps({"automatica": True})}}
@@ -1040,7 +1040,7 @@ class Reload:
         return text
 
     def box(self, seconds: float) -> str:
-        """Box finale (CHAT_MARKDOWN) con i dettagli di tutte le fasi."""
+        """Box finale (TOOLS_MARKDOWN) con i dettagli di tutte le fasi."""
         if self.compaction is not None:
             call = {"id": f"compact_{uuid.uuid4().hex[:12]}",
                     "function": {"name": compact_tool.TOOL_NAME, "arguments": json.dumps({"automatica": True})}}
@@ -1850,7 +1850,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
                 announced = True
                 if note := status_event(COMPACT_STATUS):
                     yield note
-                if not CHAT_MARKDOWN and (note := status_chunk(COMPACT_START)):
+                if not TOOLS_MARKDOWN and (note := status_chunk(COMPACT_START)):
                     yield note
             if run is not None and run.changed.is_set():
                 run.changed.clear()
@@ -1875,10 +1875,10 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
 
     def status_event(description: str, done: bool = False) -> str:
         """Riga di stato sopra la risposta (evento "status" di Open WebUI, inoltrato dal campo `event` dei chunk):
-        a differenza del testo si aggiorna. Gli altri client ignorano il campo. Solo con CHAT_MARKDOWN: senza, la
+        a differenza del testo si aggiorna. Gli altri client ignorano il campo. Solo con LIVE_MARKDOWN: senza, la
         chat resta testo semplice (es. da leggere a voce)."""
         nonlocal bar_visible
-        if not interactive or not CHAT_MARKDOWN:
+        if not interactive or not LIVE_MARKDOWN:
             return ""
         bar_visible = True
         return chunk({}, extra={"event": {"type": "status", "data": {"description": description, "done": done}}})
@@ -1896,14 +1896,14 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
     def reload_start(reload: Reload) -> str:
         out = status_event(RELOAD_STATUS)
         reload.shown_at, reload.shown_pct = time.monotonic(), 0
-        if not CHAT_MARKDOWN:
+        if not TOOLS_MARKDOWN:
             out += status_chunk(reload.start_line())
         return out
 
     def reload_end(reload: Reload, seconds: float) -> str:
         nonlocal need_sep
         out = status_event(reload.final_label(), done=True) + hide_bar()
-        if CHAT_MARKDOWN:
+        if TOOLS_MARKDOWN:
             out += chunk({"content": close_think() + ("\n\n" if need_sep else "") + reload.box(seconds) + "\n\n"})
             need_sep = False
             progress_timer.visible()
@@ -2078,7 +2078,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
                         out = ""
                         if THINK and (thought := fwd.pop("reasoning_content", None) or fwd.pop("reasoning", None)):
                             out += open_think() + thought  # ragionamento come <think> nel punto in cui avviene
-                        elif not THINKING:  # ragionamento non inviato al client
+                        elif not THINKING_MARKDOWN:  # ragionamento non inviato al client
                             fwd.pop("reasoning_content", None)
                             fwd.pop("reasoning", None)
                         elif fwd.get("reasoning_content"):
@@ -2166,7 +2166,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
             yield error(f"errore nell'esecuzione dei tool: {task.exception()}")
             return
         repeated = repeats.add(server, task.result())
-        if CHAT_MARKDOWN:
+        if TOOLS_MARKDOWN:
             res = task.result()
             boxes = "\n".join(tool_box(c, r, i) for c, r, i in zip(server, res, res.images))
             yield chunk({"content": ("\n\n" if need_sep else "") + boxes + "\n\n"})

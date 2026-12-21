@@ -463,6 +463,15 @@ _2026-12-21_
 - [x] Barra degli aggiornamenti di Open WebUI solo con `CHAT_MARKDOWN=true`; chiusa e nascosta (`hidden: true`) prima di ogni box (tool con avanzamento, compattazione, caricamento) e a fine risposta; visibile in caso di errore
 - [x] Compattazione: nella scelta del taglio contano anche il ragionamento dei messaggi (rimandato al motore), gli allegati e le definizioni dei tool, così la parte recente rispetta davvero `COMPACT_TARGET` e il riassunto copre più messaggi
 
+### M50 · Variabili separate per ragionamento, box e aggiornamenti live
+_2026-12-21_
+
+- [x] `THINKING_MARKDOWN` (default `false`) al posto di `THINKING`: con `false` il ragionamento non arriva al client, con `true` in `reasoning_content` oppure, con `SPLIT_THINKING=true`, come blocchi `<think>` separati
+- [x] `TOOLS_MARKDOWN` (default `false`) al posto di `CHAT_MARKDOWN`: box dei tool, della compattazione e del caricamento della chat; senza, le righe di testo di compattazione e caricamento solo con `TOOL_ANNOUNCEMENTS=true`
+- [x] `LIVE_MARKDOWN` (default `false`): barra degli aggiornamenti di Open WebUI (compattazione, caricamento, avanzamento dei tool), indipendente dai box
+- [x] `THINKING_LEVEL` al posto di `ENABLE_THINKING` (stessi valori: `false`, `true`, `auto` o un livello di effort)
+- [x] I vecchi nomi `THINKING`, `CHAT_MARKDOWN` e `ENABLE_THINKING` sono ignorati, con un avviso nel log
+
 ---
 
 ## Prossimi passi

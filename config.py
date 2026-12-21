@@ -132,28 +132,31 @@ def thinking_setting(value: str) -> bool | str | None:
 
 
 try:
-    ENABLE_THINKING: bool | str | None = thinking_setting(_raw("ENABLE_THINKING"))
+    THINKING_LEVEL: bool | str | None = thinking_setting(_raw("THINKING_LEVEL"))
 except ValueError:
-    ENABLE_THINKING = False
-    _errors.append(f"ENABLE_THINKING={_raw('ENABLE_THINKING')!r}: valori ammessi false, true, auto o un livello di "
+    THINKING_LEVEL = False
+    _errors.append(f"THINKING_LEVEL={_raw('THINKING_LEVEL')!r}: valori ammessi false, true, auto o un livello di "
                    "effort (es. low, medium, high)")
 TIMEZONE = text("TIMEZONE", "Europe/Rome")
 # Nome del modello presentato ai client al posto di quello del motore (vuoto = quello del motore)
 MODEL_NAME = text("MODEL_NAME")
 
-# Cosa vede il client, attivabile singolarmente (di default solo il ragionamento)
-THINKING = boolean("THINKING", True)
+# Cosa vede il client, attivabile singolarmente (di default solo il testo della risposta)
+THINKING_MARKDOWN = boolean("THINKING_MARKDOWN", False)
 SPLIT_THINKING = boolean("SPLIT_THINKING", False)
-CHAT_MARKDOWN = boolean("CHAT_MARKDOWN", False)
+TOOLS_MARKDOWN = boolean("TOOLS_MARKDOWN", False)
+LIVE_MARKDOWN = boolean("LIVE_MARKDOWN", False)
 TOOL_ANNOUNCEMENTS = boolean("TOOL_ANNOUNCEMENTS", False)
 PROGRESS_PHRASES = boolean("PROGRESS_PHRASES", False)
 PROGRESS_FIRST_SECONDS = number("PROGRESS_FIRST_SECONDS", 10, minimum=0)
 PROGRESS_EVERY_SECONDS = number("PROGRESS_EVERY_SECONDS", 20, minimum=1)
 PROGRESS_PHRASES_FILE = text("PROGRESS_PHRASES_FILE")
 # Variabili rinominate: vecchio nome -> nuovo
-RENAMED_VARS = {"SEND_CHAT_MARKDOWN": "CHAT_MARKDOWN e SPLIT_THINKING", "SHOW_THINKING": "THINKING",
+RENAMED_VARS = {"SEND_CHAT_MARKDOWN": "TOOLS_MARKDOWN e SPLIT_THINKING", "SHOW_THINKING": "THINKING_MARKDOWN",
                 "SHOW_TOOL_ANNOUNCEMENTS": "TOOL_ANNOUNCEMENTS", "SHOW_PROGRESS_PHRASES": "PROGRESS_PHRASES",
-                "TOOL_STATUS": "TOOL_ANNOUNCEMENTS", "REASONING_FORMAT": "THINKING e SPLIT_THINKING"}
+                "TOOL_STATUS": "TOOL_ANNOUNCEMENTS", "REASONING_FORMAT": "THINKING_MARKDOWN e SPLIT_THINKING",
+                "THINKING": "THINKING_MARKDOWN", "CHAT_MARKDOWN": "TOOLS_MARKDOWN e LIVE_MARKDOWN",
+                "ENABLE_THINKING": "THINKING_LEVEL"}
 
 # ---------------------------------------------------------------- database history
 ENABLE_HISTORY = boolean("ENABLE_HISTORY", True)

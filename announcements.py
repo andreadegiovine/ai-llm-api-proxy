@@ -394,7 +394,7 @@ class Announcer:
     async def _ask(self, system: str, user: str, parser=None) -> tuple[dict, dict]:
         payload = {
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            # ragionamento secondo ANNOUNCEMENTS_THINKING (a prescindere da ENABLE_THINKING); i parametri di
+            # ragionamento secondo ANNOUNCEMENTS_THINKING (a prescindere da THINKING_LEVEL); i parametri di
             # campionamento (temperatura, top_p...) sono quelli impostati in llama-server
             "max_tokens": MAX_TOKENS, "stream": False,
             "chat_template_kwargs": {"enable_thinking": THINKING},

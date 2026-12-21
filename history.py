@@ -120,7 +120,7 @@ class Session:
         self.user_keys = user_keys or []  # messaggi dell'utente fino a questo turno compreso
         self.summary: str | None = None
         self.files_until = 0  # file aperti nei messaggi con seq < files_until: sostituiti dal percorso
-        # livello di ragionamento scelto per questa chat: None = quello predefinito (ENABLE_THINKING),
+        # livello di ragionamento scelto per questa chat: None = quello predefinito (THINKING_LEVEL),
         # altrimenti False, True o un livello ("high"...)
         self.effort: bool | str | None = None
         self.effort_call: tuple[str, bool | str | None] | None = None  # cambio in questa risposta: (id, prima)

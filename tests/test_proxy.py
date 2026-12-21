@@ -238,7 +238,7 @@ def test_rilettura_del_prompt(proxy_factory):
     out = p.chat([{"role": "user", "content": "fai una rilettura"}])
     events = [json.loads(line[5:])["event"]["data"] for line in out["raw"] if '"event"' in line]
     assert events[0] == {"description": "Caricamento della chat", "done": False}
-    assert events[-1] == {"description": "Chat caricata", "done": True}
+    assert events[-2:] == [{"description": "Chat caricata", "done": True}, {"description": "", "done": True, "hidden": True}]  # chiusa e nascosta
     assert out["content"].count("<details") == 1 and 'name="Caricamento della chat"' in out["content"]
     assert "token letti in" in out["content"] and "già in cache" in out["content"]
     assert not any("prompt_progress" in line for line in out["raw"])
@@ -258,13 +258,20 @@ def test_livello_ragionamento_lettura(proxy):
     assert [b["reasoning_effort"] for b in reqs] == ["none", "none"]
 
 
-def test_avanzamento_dei_tool(proxy):
-    """Un tool MCP che invia l'avanzamento: riga di stato aggiornata mentre lavora, chiusa alla fine."""
+def test_avanzamento_dei_tool(proxy_factory):
+    """Un tool MCP che invia l'avanzamento: riga di stato aggiornata mentre lavora, poi chiusa e nascosta prima
+    del box del tool. Senza CHAT_MARKDOWN nessun aggiornamento (chat di solo testo)."""
+    proxy = proxy_factory(CHAT_MARKDOWN="true")
     out = proxy.chat([{"role": "user", "content": "mostra avanzamento"}])
     events = [json.loads(line[5:])["event"]["data"] for line in out["raw"] if '"event"' in line]
     assert {"description": "Avanzamento di prova: passo 2 di 3 · 2/3 (66%)", "done": False} in events
-    assert events[-1] == {"description": "Avanzamento di prova", "done": True}
-    assert "avanzamento completato" in out["content"]
+    assert events[-2:] == [{"description": "Avanzamento di prova", "done": True}, {"description": "", "done": True, "hidden": True}]
+    hidden_at = next(i for i, line in enumerate(out["raw"]) if '"hidden"' in line)
+    box_at = next(i for i, line in enumerate(out["raw"]) if "&lt;details" in line or "<details" in line)
+    assert hidden_at < box_at and "avanzamento completato" in out["content"]
+    plain = proxy_factory()  # CHAT_MARKDOWN=false
+    out = plain.chat([{"role": "user", "content": "mostra avanzamento"}])
+    assert not any('"event"' in line for line in out["raw"]) and "avanzamento completato" in out["content"]
 
 
 def test_timeout_di_inattivita(proxy_factory):
@@ -286,7 +293,7 @@ def test_compattazione_fasi_e_box(proxy_factory, small_llama):
     events = [json.loads(line[5:])["event"]["data"] for line in out["raw"] if '"event"' in line]
     descriptions = [e["description"] for e in events]
     assert descriptions[:2] == ["Compattazione della chat", "Caricamento della chat"]
-    assert events[-1] == {"description": "Chat caricata", "done": True}
+    assert events[-2:] == [{"description": "Chat caricata", "done": True}, {"description": "", "done": True, "hidden": True}]  # chiusa e nascosta
     assert not any("non riuscita" in d for d in descriptions)
     assert out["content"].count("<details") == 1 and 'name="Compattazione della chat"' in out["content"]
     assert "Chat compattata (messaggi riassunti" in out["content"] and "Caricamento della chat: " in out["content"]

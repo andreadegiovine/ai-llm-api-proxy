@@ -197,3 +197,19 @@ def test_caricamento_chat():
     assert r.due(100.0) and not r.due(101.0)  # al massimo ogni 2 secondi
     box = proxy.Reload(5000, compacted=True, compaction={"compacted": True, "summarized": 40, "before": 90000, "after": 5000, "n_ctx": 100000}).box(10)
     assert 'name="Compattazione della chat"' in box and "circa 5.000 token letti" in box
+
+
+def test_taglio_conta_il_ragionamento():
+    """Nella scelta del taglio conta anche il ragionamento rimandato al motore: con ragionamenti lunghi si tengono
+    meno messaggi recenti (prima si contava solo il testo visibile)."""
+    import asyncio
+    c = Compactor(None)
+    c._tokenize_ok = False  # stima dai caratteri, senza motore
+    conv = []
+    for i in range(6):
+        conv += [{"role": "user", "content": f"domanda {i}"},
+                 {"role": "assistant", "content": f"risposta {i}", "reasoning_content": "pensiero " * 300}]
+    plain = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in conv]
+    with_reasoning = asyncio.run(c._choose_boundary(conv, 0, 2500, None))
+    without = asyncio.run(c._choose_boundary(plain, 0, 2500, None))
+    assert without == 0 and with_reasoning >= 6  # il budget basta per tutto il testo, non per i ragionamenti

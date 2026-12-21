@@ -457,6 +457,12 @@ _2026-12-20_
 - [x] La compattazione si annuncia solo quando il riassunto parte davvero: con il prompt oltre la soglia ma niente da riassumere non compare più «Compattazione della chat» a ogni giro
 - [x] Test d'integrazione della compattazione (finto motore con contesto di 6000 token)
 
+### M49 · Barra degli aggiornamenti nascosta, compattazione più efficace
+_2026-12-21_
+
+- [x] Barra degli aggiornamenti di Open WebUI solo con `CHAT_MARKDOWN=true`; chiusa e nascosta (`hidden: true`) prima di ogni box (tool con avanzamento, compattazione, caricamento) e a fine risposta; visibile in caso di errore
+- [x] Compattazione: nella scelta del taglio contano anche il ragionamento dei messaggi (rimandato al motore), gli allegati e le definizioni dei tool, così la parte recente rispetta davvero `COMPACT_TARGET` e il riassunto copre più messaggi
+
 ---
 
 ## Prossimi passi

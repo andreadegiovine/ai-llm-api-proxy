@@ -361,7 +361,9 @@ class Compactor:
                 return working, info
 
         head_tokens = await self.tok_len(msg_text(head[0]), model) if head else 0
-        tail_budget = max(int(n_ctx * TARGET) - reserve - SUMMARY_TOKENS - head_tokens, 256)
+        # anche le definizioni dei tool occupano il contesto, a ogni richiesta
+        tools_tokens = await self.tok_len(json.dumps(tools, ensure_ascii=False), model) if tools else 0
+        tail_budget = max(int(n_ctx * TARGET) - reserve - SUMMARY_TOKENS - head_tokens - tools_tokens, 256)
         b = await self._choose_boundary(conv, k, tail_budget, model)
         if b <= k:
             log.warning("niente da compattare: i messaggi recenti da soli superano il budget (%d token)", before)
@@ -437,11 +439,22 @@ class Compactor:
             return head + tail
         return head + [{"role": "user", "content": f"{SUMMARY_HEADER}\n\n{summary}"}] + tail
 
+    async def _msg_tokens(self, m: dict, model) -> int:
+        """Token che un messaggio occupa nel prompt, per la scelta del taglio: testo, chiamate ai tool,
+        ragionamento (il proxy lo rimanda al motore e il template di molti modelli lo conserva, es. Qwen4) e
+        allegati (MEDIA_TOKENS ciascuno). Il ragionamento non entra nei riassunti, ma nel prompt sì."""
+        text = msg_text(m)
+        if m.get("reasoning_content"):
+            text += "\n" + str(m["reasoning_content"])
+        c = m.get("content")
+        media = sum(1 for p in c if isinstance(p, dict) and p.get("type") != "text") if isinstance(c, list) else 0
+        return await self.tok_len(text, model) + media * MEDIA_TOKENS + 8
+
     async def _choose_boundary(self, conv, k, budget, model) -> int:
         """Indice b: conv[b:] resta intatto (messaggi recenti), conv[k:b] viene riassunto."""
         used, b = 0, len(conv)
         for i in range(len(conv) - 1, k - 1, -1):
-            t = await self.tok_len(msg_text(conv[i]), model) + 8
+            t = await self._msg_tokens(conv[i], model)
             if used + t > budget and b < len(conv):  # l'ultimo messaggio resta sempre
                 break
             used, b = used + t, i

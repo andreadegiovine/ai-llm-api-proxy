@@ -1856,8 +1856,9 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
                 run.changed.clear()
                 pending = True
             if task in done:
-                if run is not None and run.shown and (note := status_event(tool_display_name(run.shown), done=True)):
-                    yield note
+                if run is not None and run.shown and (note := status_event(tool_display_name(run.shown), done=True)
+                                                      + hide_bar()):
+                    yield note  # barra chiusa e nascosta prima del box del tool
                 return
             if pending and time.monotonic() - progress_at >= TOOL_PROGRESS_SECONDS and run.progress:
                 pending, progress_at = False, time.monotonic()
@@ -1874,10 +1875,23 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
 
     def status_event(description: str, done: bool = False) -> str:
         """Riga di stato sopra la risposta (evento "status" di Open WebUI, inoltrato dal campo `event` dei chunk):
-        a differenza del testo si aggiorna. Gli altri client ignorano il campo."""
-        if not interactive:
+        a differenza del testo si aggiorna. Gli altri client ignorano il campo. Solo con CHAT_MARKDOWN: senza, la
+        chat resta testo semplice (es. da leggere a voce)."""
+        nonlocal bar_visible
+        if not interactive or not CHAT_MARKDOWN:
             return ""
+        bar_visible = True
         return chunk({}, extra={"event": {"type": "status", "data": {"description": description, "done": done}}})
+
+    def hide_bar() -> str:
+        """Nasconde la barra degli aggiornamenti (prima di un box e a fine risposta): Open WebUI non la mostra se
+        l'ultimo aggiornamento ha hidden=true."""
+        nonlocal bar_visible
+        if not bar_visible:
+            return ""
+        bar_visible = False
+        return chunk({}, extra={"event": {"type": "status", "data": {"description": "", "done": True,
+                                                                       "hidden": True}}})
 
     def reload_start(reload: Reload) -> str:
         out = status_event(RELOAD_STATUS)
@@ -1888,7 +1902,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
 
     def reload_end(reload: Reload, seconds: float) -> str:
         nonlocal need_sep
-        out = status_event(reload.final_label(), done=True)
+        out = status_event(reload.final_label(), done=True) + hide_bar()
         if CHAT_MARKDOWN:
             out += chunk({"content": close_think() + ("\n\n" if need_sep else "") + reload.box(seconds) + "\n\n"})
             need_sep = False
@@ -1907,6 +1921,7 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
     repeats, repeated = RepeatDetector(), None
     thinking_ok = _CONFIGURED  # livello di ragionamento già accettato dal motore in questa risposta
     reload: Reload | None = None  # rilettura del prompt in corso (riga di stato e box di fine caricamento)
+    bar_visible = False  # barra degli aggiornamenti di Open WebUI visibile (da nascondere prima dei box e alla fine)
     announce = announce_tracker()
     progress_timer = progress.Progress(state.get("progress_phrases") or {}
                                        if PROGRESS_PHRASES and interactive else {})
@@ -1938,12 +1953,13 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
             if note := reload_start(reload):
                 yield note
         else:
+            if compact_started.is_set() and (note := status_event(f"{COMPACT_STATUS} non riuscita", done=True)
+                                             + hide_bar()):
+                yield note  # riassunto iniziato ma prompt invariato: errore (il box lo spiega)
             if box := compact_box(prep.result()):  # compattazione fallita o senza rilettura: subito
                 yield chunk({"content": ("\n\n" if need_sep else "") + box + "\n\n"})
                 need_sep = False
                 progress_timer.visible()
-            if compact_started.is_set() and (note := status_event(f"{COMPACT_STATUS} non riuscita", done=True)):
-                yield note  # riassunto iniziato ma prompt invariato: errore (il box lo spiega)
         progress_seen = False
         text_parts: list[str] = []
         thought_parts: list[str] = []
@@ -2114,6 +2130,8 @@ async def _chat_stream(body, session: Session, include_usage, sent: list[str], r
             if finish == "tool_calls":
                 finish = "stop"
             await save_session_async(session)  # prima della fine dello stream: il client può subito riprendere
+            if hidden := hide_bar():  # fine risposta: la barra degli aggiornamenti non resta visibile
+                yield hidden
             yield chunk({}, finish or "stop", extra=stats.fields())
             if include_usage and stats.usage():
                 yield sse({"id": cid, "object": "chat.completion.chunk", "created": created,

@@ -352,8 +352,9 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
     chat» (mentre il modello scrive il riassunto), «Caricamento della chat», poi «Caricamento della chat:
     22% (45s / 3m 25s)» (percentuale letta, tempo trascorso / tempo totale stimato, aggiornati ogni 2 secondi
     se la percentuale cambia), infine «Chat caricata». Il proxy la invia nel campo `event` dei chunk, che
-    Open WebUI passa all'interfaccia; gli altri client lo ignorano. Open WebUI conserva ogni aggiornamento
-    nella cronologia della riga (espandibile). Se il prompt supera la soglia ma non c'è niente da riassumere
+    Open WebUI passa all'interfaccia; gli altri client lo ignorano. Solo con `CHAT_MARKDOWN=true`: senza, la
+    chat resta testo semplice (es. da leggere a voce). Prima di ogni box e a fine risposta la barra viene
+    chiusa e nascosta (ultimo aggiornamento con `hidden: true`); in caso di errore resta visibile. Se il prompt supera la soglia ma non c'è niente da riassumere
     (es. il peso è tutto nel messaggio in corso) la compattazione non parte e la riga non compare.
   - `CHAT_MARKDOWN=true`: a caricamento finito (al primo token della risposta) **un solo box**
     «Compattazione della chat» con tutte le fasi: esito (token prima e dopo, messaggi riassunti, risultati
@@ -372,6 +373,10 @@ llama.cpp con un errore); un numero (es. `0.25`) = limite fisso, in frazione del
   un solo box «Caricamento della chat» con i dettagli. La riga compare al primo dato di avanzamento, dopo il primo blocco letto.
   `RELOAD_NOTICE_TOKENS=0`: solo dopo una compattazione. I dati di avanzamento (`prompt_progress`) arrivano
   al client solo se li ha chiesti lui (es. interfaccia web di llama.cpp).
+- **Quanto si riassume.** La parte recente che resta intatta deve stare in `COMPACT_TARGET` del contesto,
+  tolti riserva per la risposta, riassunto, system prompt e definizioni dei tool. Nel conto entra anche il
+  ragionamento dei messaggi: il proxy lo rimanda al motore e il template di molti modelli lo conserva (es.
+  Qwen4), quindi occupa il prompt anche se non entra nei riassunti.
 - Il prompt cambia solo durante la compattazione: tra una compattazione e l'altra ogni richiesta estende la
   precedente senza modificarla, e il motore d'inferenza rielabora solo i token nuovi.
 - I ragionamenti non entrano nei riassunti: si riassumono solo il testo dei messaggi e le chiamate
@@ -572,7 +577,7 @@ Ricerca sul web: Scarico la pagina 3 di 10 · 3/10 (30%)
 ```
 
 Titolo del tool, messaggio del tool e, se il tool indica il totale, avanzamento e percentuale. A tool finito
-la riga mostra il solo titolo (conclusa) e arriva il box come sempre. I tool che non inviano avanzamento
+la barra viene chiusa e nascosta, poi arriva il box come sempre. Solo con `CHAT_MARKDOWN=true`. I tool che non inviano avanzamento
 funzionano come prima. Lato server, con streamable HTTP le risposte devono essere in streaming (SSE): con
 risposte JSON semplici le notifiche non arrivano.
 
